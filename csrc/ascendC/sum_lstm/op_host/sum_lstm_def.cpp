@@ -22,57 +22,57 @@ public:
         // 必选输入
         this->Input("states_4d")
             .ParamType(REQUIRED)
-            .DataType({ge::DT_FLOAT16})
+            .DataType({ge::DT_BF16})
             .Format({ge::FORMAT_ND})
             .UnknownShapeFormat({ge::FORMAT_ND});
 
         this->Input("z4_4d")
             .ParamType(REQUIRED)
-            .DataType({ge::DT_FLOAT16})
+            .DataType({ge::DT_BF16})
             .Format({ge::FORMAT_ND})
             .UnknownShapeFormat({ge::FORMAT_ND});
 
         this->Input("prev_cell")
             .ParamType(REQUIRED)
-            .DataType({ge::DT_FLOAT16})
+            .DataType({ge::DT_BF16})
             .Format({ge::FORMAT_ND})
             .UnknownShapeFormat({ge::FORMAT_ND});
 
         // 可选输入
         this->Input("w_cell")
             .ParamType(OPTIONAL)
-            .DataType({ge::DT_FLOAT16})
+            .DataType({ge::DT_BF16})
             .Format({ge::FORMAT_ND})
             .UnknownShapeFormat({ge::FORMAT_ND});
 
         this->Input("b_cell")
             .ParamType(OPTIONAL)
-            .DataType({ge::DT_FLOAT16})
+            .DataType({ge::DT_BF16})
             .Format({ge::FORMAT_ND})
             .UnknownShapeFormat({ge::FORMAT_ND});
 
         this->Input("w_state")
             .ParamType(OPTIONAL)
-            .DataType({ge::DT_FLOAT16})
+            .DataType({ge::DT_BF16})
             .Format({ge::FORMAT_ND})
             .UnknownShapeFormat({ge::FORMAT_ND});
 
         this->Input("b_state")
             .ParamType(OPTIONAL)
-            .DataType({ge::DT_FLOAT16})
+            .DataType({ge::DT_BF16})
             .Format({ge::FORMAT_ND})
             .UnknownShapeFormat({ge::FORMAT_ND});
 
         // 输出
         this->Output("out_state")
             .ParamType(REQUIRED)
-            .DataType({ge::DT_FLOAT16})
+            .DataType({ge::DT_BF16})
             .Format({ge::FORMAT_ND})
             .UnknownShapeFormat({ge::FORMAT_ND});
 
         this->Output("out_cell")
             .ParamType(REQUIRED)
-            .DataType({ge::DT_FLOAT16})
+            .DataType({ge::DT_BF16})
             .Format({ge::FORMAT_ND})
             .UnknownShapeFormat({ge::FORMAT_ND});
 

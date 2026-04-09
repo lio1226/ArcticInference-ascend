@@ -516,7 +516,7 @@ extern "C" __global__ __aicore__ void sum_lstm(GM_ADDR states4d, GM_ADDR z4_4d, 
         // 标准处理路径
         if (dataTypeSize == 2) {
             // bfloat16
-            SumLstmKernel<bfloat16> op;
+            SumLstmKernel<bfloat16_t> op;
             op.Init(states4d, z4_4d, prevCell, wCell, bCell, wState, bState,
                     outState, outCell, workspace, &tilingData);
             op.Process();

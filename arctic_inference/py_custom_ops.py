@@ -9,7 +9,7 @@ logger = logging.getLogger(__name__)
 
 def try_load_torch_library() -> bool:
     package_name = 'arctic_inference'
-    module_basename = 'custom_ops'
+    module_basename = '_cann_opes_custom'
 
     package_path = __import__(package_name).__path__[0]
 
@@ -57,50 +57,6 @@ def try_load_jit_library() -> bool:
         return False
 
 
-def reshape_and_cache_flash_bulk(
-    keys: list[torch.Tensor],
-    values: list[torch.Tensor],
-    key_caches: list[torch.Tensor],
-    value_caches: list[torch.Tensor],
-    slot_mapping: torch.Tensor,
-    kv_cache_dtype: str,
-    k_scales: list[torch.Tensor],
-    v_scales: list[torch.Tensor],
-    num_heads: int,
-    head_size: int,
-) -> None:
-    torch.ops.arctic_inference.reshape_and_cache_flash_bulk(
-        keys, values, key_caches, value_caches, slot_mapping, kv_cache_dtype,
-        k_scales, v_scales, num_heads, head_size)
-
-
-def reshape_and_cache_flash_fp4(
-    keys: torch.Tensor,
-    values: torch.Tensor,
-    key_cache: torch.Tensor,
-    value_cache: torch.Tensor,
-    key_cache_scales: torch.Tensor,
-    value_cache_scales: torch.Tensor,
-    slot_mapping: torch.Tensor,
-    kv_cache_dtype: str,
-    k_scale: torch.Tensor,
-    v_scale: torch.Tensor,
-) -> None:
-    torch.ops.arctic_inference.reshape_and_cache_flash_fp4(
-        keys, values, key_cache, value_cache, slot_mapping, kv_cache_dtype,
-        k_scale, v_scale, key_cache_scales, value_cache_scales)
-
-
-def speculator_ln(
-    input: torch.Tensor,
-    weight: torch.Tensor,
-    bias: torch.Tensor,
-    eps: float,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    return torch.ops.arctic_inference.speculator_ln_cuda(
-        input, weight, bias, eps)
-
-
 def sum_lstm(
     states_4d: torch.Tensor,
     z4_4d: torch.Tensor,
@@ -112,11 +68,10 @@ def sum_lstm(
     alpha: float,
     eps_cell: float,
     eps_state: float,
-    use_fast_gelu: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    return torch.ops.arctic_inference.sum_lstm_cuda(
+    return torch.ops.arctic_inference.npu_sum_lstm(
         states_4d, z4_4d, prev_cell_d, w_cell, b_cell, w_state, b_state, alpha,
-        eps_cell, eps_state, use_fast_gelu)
+        eps_cell, eps_state)
 
 
 def sum_lstm_pypto(

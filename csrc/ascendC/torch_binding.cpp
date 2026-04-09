@@ -47,7 +47,7 @@
 #include <c10/util/Exception.h>
 #include <c10/util/Logging.h>
 
-namespace vllm_ascend {
+namespace arctic_inference {
 
 std::tuple<at::Tensor, at::Tensor> npu_sum_lstm(
     const at::Tensor& states_4d,
@@ -71,7 +71,7 @@ std::tuple<at::Tensor, at::Tensor> npu_sum_lstm(
     return std::tuple<at::Tensor, at::Tensor>(out_state, out_cell);
 }
 
-} // namespace vllm_ascend
+} // namespace arctic_inference
 
 TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
 {
@@ -91,5 +91,5 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
                      "bool use_fast_gelu=True) "
         "-> (Tensor out_state, Tensor out_cell)"
     );
-    ops.impl("npu_sum_lstm", torch::kPrivateUse1, &vllm_ascend::npu_sum_lstm);
+    ops.impl("npu_sum_lstm", torch::kPrivateUse1, &arctic_inference::npu_sum_lstm);
 }

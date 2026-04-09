@@ -453,6 +453,8 @@ function(add_bin_compile_target)
             list(APPEND _BUILD_COMMAND export HI_PYTHON="python3" &&)
             list(APPEND _BUILD_COMMAND export TILINGKEY_PAR_COMPILE=1 &&)
             list(APPEND _BUILD_COMMAND export BIN_FILENAME_HASHED=1 &&)
+            # Ensure PYTHONPATH includes the Python site-packages for numpy availability in opc_tool
+            list(APPEND _BUILD_COMMAND export PYTHONPATH="${PYTHONPATH}" &&)
             list(APPEND _BUILD_COMMAND bash ${bin_script} ${OP_SRC_OUT_DIR}/${op_type}.py ${OP_BIN_OUT_DIR})
             if(CMAKE_GENERATOR MATCHES "Unix Makefiles")
                 list(APPEND _BUILD_COMMAND && echo $(MAKE))

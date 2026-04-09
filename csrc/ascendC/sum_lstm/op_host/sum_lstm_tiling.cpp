@@ -44,7 +44,7 @@ static ge::graphStatus TilingFunc4SumLstm(gert::TilingContext* context)
 
     // 获取数据类型
     auto dtype = context->GetInputDesc(0)->GetDataType();
-    uint32_t dataTypeSize = (dtype == ge::DT_FLOAT16) ? 2 : 4;
+    uint32_t dataTypeSize = (dtype == ge::DT_BF16) ? 2 : 4;
     tiling.set_dataTypeSize(dataTypeSize);
 
     // 解析形状参数

@@ -205,10 +205,70 @@ class build_and_install_aclnn(Command):
     def finalize_options(self):
         pass
 
+    def _source_cann_env(self):
+        """Source CANN environment variables."""
+        cann_env_path = "/usr/local/Ascend/ascend-toolkit/set_env.sh"
+        if os.path.exists(cann_env_path):
+            result = subprocess.run(
+                ["bash", "-c", f"source {cann_env_path} && env"],
+                capture_output=True,
+                text=True,
+                timeout=30
+            )
+            if result.returncode == 0:
+                for line in result.stdout.splitlines():
+                    if "=" in line:
+                        key, _, value = line.partition("=")
+                        os.environ[key] = value
+                print(f"CANN environment sourced from {cann_env_path}")
+                return True
+        print(f"CANN env script not found at {cann_env_path}")
+        return False
+
+    def _detect_soc_version(self):
+        """Detect SOC version from npu-smi."""
+        try:
+            result = subprocess.run(
+                ["npu-smi", "info"],
+                capture_output=True,
+                text=True,
+                timeout=10
+            )
+            if result.returncode == 0:
+                output = result.stdout.lower()
+                if "910b" in output:
+                    return "ascend910b"
+                elif "910c" in output or "910_93" in output:
+                    return "ascend910_93"
+                elif "310p" in output:
+                    return "ascend310p"
+                else:
+                    print("Could not auto-detect SOC_VERSION from npu-smi output")
+                    return None
+            else:
+                print(f"npu-smi info failed: {result.stderr.strip()}")
+                return None
+        except (FileNotFoundError, subprocess.TimeoutExpired) as e:
+            print(f"npu-smi not found or timed out: {e}")
+            return None
+
     def run(self):
         try:
+            soc_version = os.getenv("SOC_VERSION")
+            if soc_version is None:
+                print("SOC_VERSION not set, sourcing CANN environment...")
+                self._source_cann_env()
+                
+                print("Attempting to auto-detect SOC_VERSION...")
+                soc_version = self._detect_soc_version()
+                
+                if soc_version is None:
+                    print("Could not detect SOC_VERSION, skipping build_aclnn step")
+                    return
+
+            print(f"Using SOC_VERSION: {soc_version}")
             print("Running bash build_aclnn.sh ...")
-            subprocess.check_call(["bash", "csrc/ascendC/build_aclnn.sh", ROOT_DIR, os.getenv("SOC_VERSION", None)])
+            subprocess.check_call(["bash", "csrc/ascendC/build_aclnn.sh", ROOT_DIR, soc_version])
             print("build_aclnn.sh executed successfully!")
         except subprocess.CalledProcessError as e:
             print(f"Error running build_aclnn.sh: {e}")
@@ -231,6 +291,6 @@ setup(
     cmdclass={
         "build_ext": CMakeBuild,
         'build_py': CompileGrpc,
-        "build_aclnn": build_and_install_aclnn
+        # "build_aclnn": build_and_install_aclnn
     },
 )

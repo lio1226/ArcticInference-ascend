@@ -753,12 +753,16 @@ class ArcticLSTMSpeculator(nn.Module, SpeculatorTPInit):
                 #     w_cell, b_cell, w_state, b_state,
                 #     alpha, eps_cell, eps_state, use_fast_gelu
                 # )
-                sum_lstm_pypto(
+                # sum_lstm_pypto(
+                #     states_4d, z4_4d, pc_d,
+                #     w_cell, b_cell, w_state, b_state,
+                #     state_d, cell_d,
+                #     alpha, eps_cell, eps_state
+                # )
+                state_d, cell_d = sum_lstm(
                     states_4d, z4_4d, pc_d,
                     w_cell, b_cell, w_state, b_state,
-                    state_d, cell_d,
-                    alpha, eps_cell, eps_state
-                )
+                    alpha, eps_cell, eps_state)
 
                 state       = state_d.reshape(orig_cell_shape)    # [B, 1, D_gate]
                 cell_states = cell_d.reshape(orig_cell_shape)     # [B, 1, D_gate]

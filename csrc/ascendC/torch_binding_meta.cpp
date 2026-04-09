@@ -33,7 +33,7 @@
  * See below for real examples.
  */
 
-namespace vllm_ascend {
+namespace arctic_inference {
 namespace meta {
 const int64_t INT4_NUMS_IN_INT32 = 8;
 
@@ -82,13 +82,13 @@ std::tuple<at::Tensor, at::Tensor> npu_sum_lstm_meta(
 }
 
 } // namespace meta
-} // namespace vllm_ascend
+} // namespace arctic_inference
 
 namespace {
 // Register the meta implementations of the custom kernels for symbolic tracing, this will also
 // the custom kernel been captured into aclgraph
 TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     // sum_lstm
-    ops.impl("npu_sum_lstm", &vllm_ascend::meta::npu_sum_lstm_meta);
+    ops.impl("npu_sum_lstm", &arctic_inference::meta::npu_sum_lstm_meta);
 }
 }
