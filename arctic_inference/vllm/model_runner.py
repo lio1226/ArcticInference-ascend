@@ -59,43 +59,6 @@ from arctic_inference.suffix_decoding import (SuffixDecodingCache,
 from arctic_inference.vllm.spec_dec.arctic_proposer import (ArcticProposer,
                                                             SuffixProposer)
 
-SP_TP_MODE = None
-
-
-@contextlib.contextmanager
-def set_shift_parallel_mode(mode: Optional[bool]):
-    """
-    Swap the tensor-parallel group to an SP-compatible variant when 'mode' is True.
-    """
-    if mode is None:
-        yield
-        return
-
-    global SP_TP_MODE
-
-    if not is_shift_parallel_mode():
-        assert not parallel_state._TP_STATE_PATCHED
-        parallel_state._ORIG_TP = parallel_state._TP
-
-    old_mode = SP_TP_MODE
-    old_tp_group = parallel_state.get_tp_group()
-    SP_TP_MODE = mode
-
-    parallel_state._TP = (parallel_state._SP_TP
-                          if mode else parallel_state._ORIG_TP)
-
-    try:
-        yield
-    finally:
-        SP_TP_MODE = old_mode
-        parallel_state._TP = old_tp_group
-
-
-def is_shift_parallel_mode() -> bool:
-    """Check if the shift parallel mode is enabled."""
-    global SP_TP_MODE
-    return SP_TP_MODE is True
-
 
 class GPUModelRunnerPatch(ArcticPatch[GPUModelRunner]):
     """
@@ -120,17 +83,8 @@ class GPUModelRunnerPatch(ArcticPatch[GPUModelRunner]):
         vllm_config: VllmConfig,
         device: torch.device,
     ):
-        if vllm_config.parallel_config.ulysses_sequence_parallel_size > 1:
-            self.use_ulysses = True
-            pass_config = vllm_config.compilation_config.pass_config
-            if pass_config.enable_sp:
-                raise ValueError(
-                    "Ulysses sequence parallelism is incompatible with native "
-                    "sequence parallelism. Set enable_sequence_parallelism "
-                    "to False in the pass config to use Ulysses."
-                )
-        else:
-            self.use_ulysses = False
+
+        self.use_ulysses = False
 
         arctic_methods = ("arctic", "suffix", "mlp_speculator")
         is_arctic_spec = (vllm_config.speculative_config is not None and 
@@ -366,8 +320,7 @@ class GPUModelRunnerPatch(ArcticPatch[GPUModelRunner]):
             try:
                 if shift_ctx is not None:
                     cc.static_forward_context = shift_ctx
-                with set_shift_parallel_mode(True):
-                    self._dummy_run(self.max_num_tokens, is_profile=True)
+                self._dummy_run(self.max_num_tokens, is_profile=True)
             finally:
                 self.model = orig_model
                 cc.static_forward_context = base_ctx
@@ -394,8 +347,7 @@ class GPUModelRunnerPatch(ArcticPatch[GPUModelRunner]):
             kwargs[input_key] = input_tensor[N_offset:N_offset + N_ulysses]
             kwargs['positions'] = positions[N_offset:N_offset + N_ulysses]
 
-            with set_shift_parallel_mode(False):
-                output = model_forward(*args, **kwargs)
+            output = model_forward(*args, **kwargs)
 
             if output.size(0) == N_ulysses:
                 model_output = torch.empty((N, output.shape[1]),
@@ -639,9 +591,8 @@ class GPUModelRunnerPatch(ArcticPatch[GPUModelRunner]):
             self.model = self.shift_model
             if shift_ctx is not None:
                 cc.static_forward_context = shift_ctx
-            with set_shift_parallel_mode(True), \
-                 self._use_shift_cudagraph_tables():
-                result = self._orig_execute_model(scheduler_output, intermediate_tensors)
+
+            result = self._orig_execute_model(scheduler_output, intermediate_tensors)
         finally:
             self.model = orig_model
             cc.static_forward_context = base_ctx
@@ -1630,8 +1581,7 @@ class GPUModelRunnerPatch(ArcticPatch[GPUModelRunner]):
                 shift_config.parallel_config.ulysses_sequence_parallel_size
             )
             shift_config.parallel_config.ulysses_sequence_parallel_size = 1
-            with set_shift_parallel_mode(True):
-                self.shift_model = get_model(vllm_config=shift_config)
+            self.shift_model = get_model(vllm_config=shift_config)
             self.shift_parallel_threshold = (
                 shift_config.parallel_config.shift_parallel_threshold
             )
@@ -1691,56 +1641,6 @@ class GPUModelRunnerPatch(ArcticPatch[GPUModelRunner]):
                 has_lora=case.has_lora,
             )
         return new_bs
-
-
-    @contextlib.contextmanager
-    def _shift_graph_capture_context(self):
-        """Disable custom all-reduce on the _SP_TP group during shift model
-        graph capture so it falls back to pynccl (NCCL), which handles graph
-        capture natively.  The _SP_TP group's ca_comm was never set up through
-        the normal vLLM graph_capture() path, so using it inside a CUDA graph
-        would crash."""
-        from vllm.distributed.device_communicators.cuda_communicator import (
-            CudaCommunicator,
-        )
-        sp_tp = parallel_state._SP_TP
-        ca_comm = None
-        if sp_tp is not None and sp_tp.device_communicator is not None:
-            assert isinstance(sp_tp.device_communicator, CudaCommunicator)
-            ca_comm = sp_tp.device_communicator.ca_comm
-        saved_disabled = None
-        if ca_comm is not None:
-            saved_disabled = ca_comm.disabled
-            ca_comm.disabled = True
-        try:
-            yield
-        finally:
-            if ca_comm is not None and saved_disabled is not None:
-                ca_comm.disabled = saved_disabled
-
-    @contextlib.contextmanager
-    def _use_shift_cudagraph_tables(self):
-        """Temporarily swap compilation_config sizes to the shift (unscaled)
-        lookup table so that vLLM internals (dispatcher, pad_for_cudagraph,
-        bounds checks) all see the shift model's sizes."""
-        cc = self.compilation_config
-        saved_sizes = cc.cudagraph_capture_sizes
-        saved_max = cc.max_cudagraph_capture_size
-        saved_table = cc.bs_to_padded_graph_size
-
-        shift_sizes = self.vllm_config._shift_cudagraph_capture_sizes
-        shift_max = self.vllm_config._shift_max_cudagraph_capture_size
-        shift_table = self.vllm_config._shift_bs_to_padded_graph_size
-
-        cc.cudagraph_capture_sizes = shift_sizes
-        cc.max_cudagraph_capture_size = shift_max
-        cc.bs_to_padded_graph_size = shift_table
-        try:
-            yield
-        finally:
-            cc.cudagraph_capture_sizes = saved_sizes
-            cc.max_cudagraph_capture_size = saved_max
-            cc.bs_to_padded_graph_size = saved_table
 
     def _capture_cudagraphs(
         self,
@@ -1816,14 +1716,11 @@ class GPUModelRunnerPatch(ArcticPatch[GPUModelRunner]):
                 try:
                     if shift_ctx is not None:
                         cc.static_forward_context = shift_ctx
-                    with set_shift_parallel_mode(True), \
-                         self._use_shift_cudagraph_tables(), \
-                         self._shift_graph_capture_context():
-                        self._orig_capture_cudagraphs(
-                            compilation_cases_shift,
-                            cudagraph_runtime_mode,
-                            uniform_decode,
-                        )
+                    self._orig_capture_cudagraphs(
+                        compilation_cases_shift,
+                        cudagraph_runtime_mode,
+                        uniform_decode,
+                    )
                 finally:
                     self.model = orig_model
                     cc.static_forward_context = base_ctx

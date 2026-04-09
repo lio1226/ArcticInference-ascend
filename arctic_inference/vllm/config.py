@@ -93,9 +93,9 @@ class SpeculativeConfigPatch(ArcticPatch[SpeculativeConfig]):
                                                    and self.enable_suffix_decoding)
         use_hybrid = (self.method == "arctic" and self.enable_suffix_decoding)
 
-        if (use_suffix or is_arctic_method) and self.disable_by_batch_size is None:
+        if (use_suffix or is_arctic_method):
             logger.info("Defaulting disable_by_batch_size to 64")
-            self.disable_by_batch_size = 64
+            self.disable_by_batch_size = None
 
         if use_hybrid:
             self.suffix_speculative_tokens = self.suffix_cache_max_depth
@@ -117,13 +117,15 @@ class SpeculativeConfigPatch(ArcticPatch[SpeculativeConfig]):
 
         if is_arctic_method:
             actual_draft_model = getattr(self, "draft_model", None)
-            
-            self.draft_model = None 
+            origin_speculative_method = "arctic"
+
+            self.draft_model = None
             
             try:
                 self._orig_post_init()
             finally:
                 self.draft_model = actual_draft_model
+                self.method = origin_speculative_method
             
             if self.num_speculative_tokens == 0:
                 self.num_speculative_tokens = getattr(self, "num_lookahead_slots", 1)
@@ -178,6 +180,9 @@ class MLPSpeculatorConfigPatch(ArcticPatch[MLPSpeculatorConfig]):
         # The convertor tries to calculate head_size = hidden_size // num_attention_heads
         if not hasattr(self, "num_attention_heads"):
             self.num_attention_heads = 1
+        
+        if not hasattr(self, "num_hidden_layers"):
+            self.num_hidden_layers = 1
         
         if not hasattr(self, "hidden_size"):
             # Fallback to n_embd if present, otherwise default to a safe dummy value

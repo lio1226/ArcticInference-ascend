@@ -22,15 +22,12 @@ from vllm.v1.worker.worker_base import WorkerBase
 
 from arctic_inference.patching import ArcticPatch
 from arctic_inference.utils import get_compatible_vllm_version
-from arctic_inference.vllm.args import EngineArgsPatch, AsyncEngineArgsPatch
-from arctic_inference.vllm.config import (ParallelConfigPatch,
-                                          SpeculativeConfigPatch,
+from arctic_inference.vllm.config import (SpeculativeConfigPatch,
                                           VllmConfigPatch,
                                           MLPSpeculatorConfigPatch)
 from arctic_inference.vllm.stats import (SpecDecodingStatsPatch, 
                                          SpecDecodingLoggingPatch)
 from arctic_inference.vllm.structured_output import XgrammarBackendPatch
-from arctic_inference.vllm.ulysses import apply_shift_parallel_patches
 
 
 logger = init_logger(__name__)
@@ -245,9 +242,9 @@ class WorkerBasePatch(ArcticPatch[WorkerBase]):
         # they are initialized, which will cause process forking to fail. For
         # these patches, we need to delay the initialization until after the
         # process has been forked (i.e., in the WorkerBase initializer).
-        from arctic_inference.vllm.model_runner import GPUModelRunnerPatch
+        from arctic_inference.vllm.model_runner_ascend import ModelRunnerPatch
 
-        GPUModelRunnerPatch.apply_patch()
+        ModelRunnerPatch.apply_patch()
 
         return self._orig_init(*args, **kwargs)
 
@@ -255,18 +252,8 @@ class WorkerBasePatch(ArcticPatch[WorkerBase]):
 def apply_arctic_patches():
 
     from transformers import AutoConfig
-    from arctic_inference.common.swiftkv import LlamaSwiftKVConfig
-
-    # Register SwiftKV model configurations to transformers.
-    AutoConfig.register("llama_swiftkv", LlamaSwiftKVConfig)
 
     from vllm import ModelRegistry
-    #from arctic_inference.vllm.swiftkv import LlamaSwiftKVForCausalLM
-
-    # Register SwiftKV model definitions to vLLM.
-    ModelRegistry.register_model(
-        "LlamaSwiftKVForCausalLM",
-        "arctic_inference.vllm.swiftkv:LlamaSwiftKVForCausalLM")
 
     # Register ArcticSpeculator models to vLLM.
     from arctic_inference.vllm.spec_dec.arctic_speculator import (
@@ -288,15 +275,9 @@ def apply_arctic_patches():
     AsyncSchedulerPatch.apply_patch()
 
     # Patches to vLLM arguments and configuration objects.
-    EngineArgsPatch.apply_patch()
-    AsyncEngineArgsPatch.apply_patch()
-    ParallelConfigPatch.apply_patch()
     SpeculativeConfigPatch.apply_patch()
     SpecDecodingStatsPatch.apply_patch()
     SpecDecodingLoggingPatch.apply_patch()
     VllmConfigPatch.apply_patch()
     XgrammarBackendPatch.apply_patch()
     MLPSpeculatorConfigPatch.apply_patch()
-
-    # Main optimization patches.
-    apply_shift_parallel_patches()

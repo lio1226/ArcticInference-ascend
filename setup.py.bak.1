@@ -1,0 +1,376 @@
+# Copyright 2025 Snowflake Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import importlib.util
+import logging
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from sysconfig import get_paths
+
+import torch
+
+from setuptools import Command, Extension, setup
+from setuptools.command.build_ext import build_ext
+from setuptools.command.build_py import build_py as _build_py
+from setuptools.command.develop import develop
+from setuptools.command.install import install
+
+
+ROOT_DIR = os.path.dirname(__file__)
+logger = logging.getLogger(__name__)
+
+
+def get_value_from_lines(lines: list[str], key: str) -> str:
+    for line in lines:
+        line = " ".join(line.split())
+        if key in line:
+            return line.split(":")[-1].strip()
+    return ""
+
+
+def get_chip_type() -> str:
+    try:
+        npu_info_lines = subprocess.check_output(["npu-smi", "info", "-l"]).decode().strip().split("\n")
+        npu_id = int(get_value_from_lines(npu_info_lines, "NPU ID"))
+        chip_info_lines = (
+            subprocess.check_output(["npu-smi", "info", "-t", "board", "-i", str(npu_id), "-c", "0"])
+            .decode()
+            .strip()
+            .split("\n")
+        )
+        chip_name = get_value_from_lines(chip_info_lines, "Chip Name")
+        chip_type = get_value_from_lines(chip_info_lines, "Chip Type")
+        npu_name = get_value_from_lines(chip_info_lines, "NPU Name")
+
+        if "310" in chip_name:
+            return (chip_type + chip_name).lower()
+        elif "910" in chip_name:
+            if chip_type:
+                return (chip_type + chip_name).lower()
+            else:
+                return (chip_name + "_" + npu_name).lower()
+        elif "950" in chip_name:
+            return (chip_name + "_" + npu_name).lower()
+        else:
+            raise ValueError(f"Unable to recognize chip name: {chip_name}")
+    except subprocess.CalledProcessError as e:
+        raise RuntimeError(f"Get chip info failed: {e}")
+    except FileNotFoundError:
+        logging.warning("npu-smi command not found")
+        return ""
+
+
+SOC_VERSION = os.environ.get("SOC_VERSION", "")
+if not SOC_VERSION:
+    soc_version = get_chip_type()
+    if soc_version:
+        SOC_VERSION = soc_version
+
+ASCEND_HOME_PATH = os.environ.get("ASCEND_HOME_PATH", "/usr/local/Ascend/ascend-toolkit/latest")
+
+
+def check_or_set_default_env(cmake_args, env_name, env_variable, default_path=""):
+    if env_variable is None:
+        logging.warning(f"No {env_name} found, using default: {default_path}")
+        env_variable = default_path
+    else:
+        logging.info(f"Found existing {env_name}: {env_variable}")
+    if env_name == "ASCEND_HOME_PATH":
+        os.environ["ASCEND_HOME_PATH"] = env_variable
+    cmake_args += [f"-D{env_name}={env_variable}"]
+    return cmake_args
+
+
+def gen_build_info():
+    soc_to_device = {
+        "910b": "A2",
+        "910c": "A3",
+        "310p": "_310P",
+        "ascend910b1": "A2",
+        "ascend910b2": "A2",
+        "ascend910_9391": "A3",
+        "ascend910_9392": "A3",
+        "ascend310p1": "_310P",
+        "ascend310p3": "_310P",
+    }
+    if "ascend950" in SOC_VERSION:
+        device_type = "A5"
+    else:
+        device_type = soc_to_device.get(SOC_VERSION, "A2")
+
+    package_dir = os.path.join(ROOT_DIR, "arctic_inference", "_build_info.py")
+    with open(package_dir, "w+") as f:
+        f.write("# Auto-generated file\n")
+        f.write(f"__device_type__ = '{device_type}'\n")
+    logging.info(f"Generated _build_info.py with SOC version: {SOC_VERSION}")
+
+
+class custom_develop(develop):
+    def run(self):
+        gen_build_info()
+        super().run()
+
+
+class custom_build_info(_build_py):
+    def run(self):
+        gen_build_info()
+        super().run()
+
+
+class build_and_install_aclnn(Command):
+    description = "Build and install AclNN by running build_aclnn.sh"
+    user_options = []
+
+    def initialize_options(self):
+        pass
+
+    def finalize_options(self):
+        pass
+
+    def run(self):
+        try:
+            print("Running bash build_aclnn.sh ...")
+            subprocess.check_call(["bash", "csrc/build_aclnn.sh", ROOT_DIR, SOC_VERSION])
+            print("build_aclnn.sh executed successfully!")
+        except subprocess.CalledProcessError as e:
+            print(f"Error running build_aclnn.sh: {e}")
+            raise SystemExit(e.returncode)
+
+
+PLAT_TO_CMAKE = {
+    "win32": "Win32",
+    "win-amd64": "x64",
+    "win-arm32": "ARM",
+    "win-arm64": "ARM64",
+}
+
+
+class CMakeExtension(Extension):
+
+    def __init__(self, name: str, sourcedir: str = "", cmake_lists_dir: str = None) -> None:
+        super().__init__(name, sources=[])
+        self.sourcedir = os.fspath(Path(sourcedir).resolve())
+        self.cmake_lists_dir = os.fspath(Path(cmake_lists_dir).resolve()) if cmake_lists_dir else self.sourcedir
+
+
+class CMakeBuild(build_ext):
+    did_config: dict = {}
+
+    def build_extension(self, ext: CMakeExtension) -> None:
+        if hasattr(ext, 'cmake_lists_dir') and ext.cmake_lists_dir != ext.sourcedir:
+            self._build_aclnn_extension(ext.cmake_lists_dir)
+        else:
+            self._build_original_extension(ext)
+
+    def _build_original_extension(self, ext: CMakeExtension) -> None:
+        ext_fullpath = Path.cwd() / self.get_ext_fullpath(ext.name)
+        extdir = ext_fullpath.parent.resolve()
+
+        debug = int(os.environ.get("DEBUG", 0)) if self.debug is None else self.debug
+        cfg = "Debug" if debug else "Release"
+
+        cmake_generator = os.environ.get("CMAKE_GENERATOR", "")
+
+        cmake_args = [
+            f"-DCMAKE_LIBRARY_OUTPUT_DIRECTORY={extdir}{os.sep}",
+            f"-DPYTHON_EXECUTABLE={sys.executable}",
+            f"-DCMAKE_BUILD_TYPE={cfg}",
+            f"-DTORCH_CMAKE_PREFIX_PATH={torch.utils.cmake_prefix_path}",
+        ]
+        build_args = []
+
+        minimal_build_env = os.environ.get("ARCTIC_MINIMAL_BUILD", "").lower() in ("1", "true", "on")
+        if minimal_build_env and torch.cuda.is_available():
+            major, minor = torch.cuda.get_device_capability()
+            arch_string = f"{major}.{minor}"
+            cmake_args.append(f"-DTORCH_CUDA_ARCH_LIST={arch_string}")
+
+        if "CMAKE_ARGS" in os.environ:
+            cmake_args += [item for item in os.environ["CMAKE_ARGS"].split(" ") if item]
+
+        if self.compiler.compiler_type != "msvc":
+            if not cmake_generator or cmake_generator == "Ninja":
+                try:
+                    import ninja
+                    ninja_executable_path = Path(ninja.BIN_DIR) / "ninja"
+                    cmake_args += [
+                        "-GNinja",
+                        f"-DCMAKE_MAKE_PROGRAM:FILEPATH={ninja_executable_path}",
+                    ]
+                except ImportError:
+                    pass
+        else:
+            single_config = any(x in cmake_generator for x in {"NMake", "Ninja"})
+            contains_arch = any(x in cmake_generator for x in {"ARM", "Win64"})
+            if not single_config and not contains_arch:
+                cmake_args += ["-A", PLAT_TO_CMAKE[self.plat_name]]
+            if not single_config:
+                cmake_args += [f"-DCMAKE_LIBRARY_OUTPUT_DIRECTORY_{cfg.upper()}={extdir}"]
+                build_args += ["--config", cfg]
+
+        if sys.platform.startswith("darwin"):
+            archs = re.findall(r"-arch (\S+)", os.environ.get("ARCHFLAGS", ""))
+            if archs:
+                cmake_args += ["-DCMAKE_OSX_ARCHITECTURES={}".format(";".join(archs))]
+
+        if "CMAKE_BUILD_PARALLEL_LEVEL" not in os.environ:
+            if hasattr(self, "parallel") and self.parallel:
+                build_args += [f"-j{self.parallel}"]
+
+        build_temp = Path(self.build_temp) / ext.name
+        if not build_temp.exists():
+            build_temp.mkdir(parents=True)
+
+        subprocess.run(["cmake", ext.sourcedir, *cmake_args], cwd=build_temp, check=True)
+        subprocess.run(["cmake", "--build", ".", *build_args], cwd=build_temp, check=True)
+
+    def _build_aclnn_extension(self, cmake_lists_dir: str) -> None:
+        build_temp = self.build_temp
+        os.makedirs(build_temp, exist_ok=True)
+        source_dir = os.path.abspath(ROOT_DIR)
+        python_executable = sys.executable
+        cmake_args = ["cmake"]
+        cmake_args += ["-DCMAKE_BUILD_TYPE=Release"]
+        cmake_args += ["-DCMAKE_EXPORT_COMPILE_COMMANDS=1"]
+
+        check_or_set_default_env(cmake_args, "ASCEND_HOME_PATH", ASCEND_HOME_PATH, "/usr/local/Ascend/ascend-toolkit/latest")
+        check_or_set_default_env(cmake_args, "PYTHON_EXECUTABLE", sys.executable)
+        check_or_set_default_env(cmake_args, "PYTHON_INCLUDE_PATH", get_paths()["include"])
+
+        try:
+            pybind11_cmake_path = "/usr/local/python3.11.14/lib/python3.11/site-packages/pybind11/share/cmake/pybind11"
+            # pybind11_cmake_path = subprocess.check_output([python_executable, "-m", "pybind11", "--cmakedir"]).decode().strip()
+        except subprocess.CalledProcessError as e:
+            raise RuntimeError(f"CMake configuration failed: {e}")
+
+        install_path = os.path.join(ROOT_DIR, self.build_lib)
+        if isinstance(self.distribution.get_command_obj("develop"), develop):
+            install_path = os.path.join(ROOT_DIR, "arctic_inference")
+        cmake_args += [f"-DCMAKE_INSTALL_PREFIX={install_path}"]
+        cmake_args += [f"-DCMAKE_PREFIX_PATH={pybind11_cmake_path}"]
+
+        soc_version_map = {
+            "910b": "ascend910b1",
+            "910c": "ascend910_9392",
+            "310p": "ascend310p1",
+        }
+        CANN_SOC_VERSION = soc_version_map.get(SOC_VERSION, SOC_VERSION)
+        cmake_args += [f"-DSOC_VERSION={CANN_SOC_VERSION}"]
+
+        fc_base_dir = os.path.join(ROOT_DIR, ".deps")
+        fc_base_dir = os.environ.get("FETCHCONTENT_BASE_DIR", fc_base_dir)
+        cmake_args += [f"-DFETCHCONTENT_BASE_DIR={fc_base_dir}"]
+        
+        logging.info(f"cmake config command: {cmake_args}")
+
+        try:
+            subprocess.check_call(cmake_args, cwd=build_temp)
+        except subprocess.CalledProcessError as e:
+            raise RuntimeError(f"CMake configuration failed: {e}")
+
+        try:
+            subprocess.check_call(["cmake", cmake_lists_dir] + cmake_args, cwd=build_temp)
+        except subprocess.CalledProcessError as e:
+            raise RuntimeError(f"CMake configuration failed: {e}")
+
+        num_jobs = os.cpu_count() or 4
+        build_args = ["--build", ".", f"-j={num_jobs}"]
+        try:
+            subprocess.check_call(["cmake", *build_args], cwd=build_temp)
+        except OSError as e:
+            raise RuntimeError(f"Build library failed: {e}")
+
+        install_args = ["cmake", "--install", "."]
+        try:
+            subprocess.check_call(install_args, cwd=build_temp)
+        except OSError as e:
+            raise RuntimeError(f"Install library failed: {e}")
+
+        if isinstance(self.distribution.get_command_obj("develop"), develop):
+            for root, _, files in os.walk(build_temp):
+                for file in files:
+                    if file.endswith(".so"):
+                        src_path = os.path.join(root, file)
+                        dst_path = os.path.join(self.build_lib, "arctic_inference", file)
+                        shutil.copy(src_path, dst_path)
+                        print(f"Copy: {src_path} -> {dst_path}")
+
+        src_cann_ops_custom = os.path.join(ROOT_DIR, "arctic_inference", "_cann_ops_custom")
+        dst_cann_ops_custom = os.path.join(self.build_lib, "arctic_inference", "_cann_ops_custom")
+        if os.path.exists(src_cann_ops_custom):
+            if os.path.exists(dst_cann_ops_custom):
+                shutil.rmtree(dst_cann_ops_custom)
+            shutil.copytree(src_cann_ops_custom, dst_cann_ops_custom)
+            print(f"Copy: {src_cann_ops_custom} -> {dst_cann_ops_custom}")
+
+    def run(self):
+        build_aclnn_script = os.path.join(ROOT_DIR, "csrc", "build_aclnn.sh")
+        if os.path.exists(build_aclnn_script):
+            self.run_command("build_aclnn")
+        super().run()
+
+
+class CompileGrpc(_build_py):
+    """Custom build command to compile .proto files before building."""
+
+    def run(self):
+        import os
+        import sys
+        sys.path.append(os.path.dirname(os.path.abspath(__file__)))
+        from arctic_inference.embedding.generate_proto import generate_grpc_code
+        generate_grpc_code()
+        # Run the original build_py command
+        _build_py.run(self)
+
+
+class custom_install(install):
+    def run(self):
+        self.run_command("build_ext")
+        install.run(self)
+
+
+ext_modules = []
+
+ext_modules.append(
+    CMakeExtension(name="arctic_inference.aclnn_ops", cmake_lists_dir="csrc/aclnn"),
+)
+
+if os.environ.get("ARCTIC_INFERENCE_PRECOMPILED_OPS", "").lower() in ("1", "true", "on"):
+    ext_modules.append(
+        CMakeExtension("arctic_inference.custom_ops", "csrc/custom_ops"),
+    )
+
+ext_modules.append(
+    CMakeExtension("arctic_inference.suffix_decoding._C", "csrc/suffix_decoding"),
+)
+
+
+cmdclass = {
+    "build_ext": CMakeBuild,
+    "build_py": CompileGrpc,
+    "develop": custom_develop,
+    "build_py_aclnn": custom_build_info,
+    "build_aclnn": build_and_install_aclnn,
+    "install": custom_install,
+}
+
+setup(
+    ext_modules=ext_modules,
+    cmdclass=cmdclass,
+)

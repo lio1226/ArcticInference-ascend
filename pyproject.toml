@@ -23,13 +23,11 @@ arctic_inference = "arctic_inference.vllm.plugin:arctic_inference_plugin"
 [tool.setuptools]
 packages = [
     "arctic_inference",
-    "arctic_inference.common",
-    "arctic_inference.common.swiftkv",
     "arctic_inference.dynasor",
+    "arctic_inference.ops",
     "arctic_inference.op_builder",
     "arctic_inference.suffix_decoding",
     "arctic_inference.vllm",
-    "arctic_inference.vllm.swiftkv",
     "arctic_inference.vllm.spec_dec",
     "arctic_inference.embedding",
     "arctic_inference.csrc",

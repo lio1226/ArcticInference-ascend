@@ -16,10 +16,11 @@ from vllm.model_executor.layers.quantization.utils.marlin_utils_fp8 import (
     apply_fp8_marlin_linear, prepare_fp8_layer_for_marlin)
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     is_layer_skipped)
+from vllm.model_executor.layers.quantization.utils.fp8_utils import W8A8BlockFp8LinearOp
 from vllm.model_executor.layers.quantization.utils.w8a8_utils import (
-    Fp8LinearOp, convert_to_channelwise,
-    cutlass_block_fp8_supported, cutlass_fp8_supported,
-    maybe_create_device_identity, normalize_e4m3fn_to_e4m3fnuz,
+    convert_to_channelwise,
+    cutlass_block_fp8_supported,
+    normalize_e4m3fn_to_e4m3fnuz,
     requantize_with_max_scale)
 from vllm.model_executor.parameter import (BlockQuantScaleParameter,
                                            ModelWeightParameter,
@@ -66,7 +67,7 @@ class OriginalFp8LinearMethod(LinearMethodBase):
             # Marlin doesn't support block-wise fp8
             self.use_marlin = False
 
-        self.fp8_linear = Fp8LinearOp(act_quant_static=False)
+        self.fp8_linear = W8A8BlockFp8LinearOp(cutlass_block_fp8_supported=False)
 
     def create_weights(
         self,
@@ -78,7 +79,9 @@ class OriginalFp8LinearMethod(LinearMethodBase):
         params_dtype: torch.dtype,
         **extra_weight_attrs,
     ):
-        maybe_create_device_identity()
+        global TORCH_DEVICE_IDENTITY
+        if TORCH_DEVICE_IDENTITY is None:
+            TORCH_DEVICE_IDENTITY = torch.ones(1, dtype=torch.float32)
 
         output_size_per_partition = sum(output_partition_sizes)
         weight_loader = extra_weight_attrs.get("weight_loader")

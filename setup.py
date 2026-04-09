@@ -16,13 +16,14 @@
 import os
 import re
 import shutil
+import logging
 import subprocess
 import sys
 from pathlib import Path
 
 import torch
 
-from setuptools import Extension, setup
+from setuptools import Extension, setup, Command
 from setuptools.command.build_ext import build_ext
 from setuptools.command.build_py import build_py as _build_py
 
@@ -33,6 +34,26 @@ PLAT_TO_CMAKE = {
     "win-arm32": "ARM",
     "win-arm64": "ARM64",
 }
+ROOT_DIR = os.path.dirname(__file__)
+logger = logging.getLogger(__name__)
+
+
+def check_or_set_default_env(cmake_args, env_name, env_variable, default_path=""):
+    if env_variable is None:
+        logging.warning(
+            f"No {env_name} found in your environment, pleause try to set {env_name} "
+            "if you customize the installation path of this library, otherwise default "
+            "path will be adapted during build this project"
+        )
+        logging.warning(f"Set default {env_name}: {default_path}")
+        env_variable = default_path
+    else:
+        logging.info(f"Found existing {env_name}: {env_variable}")
+    # cann package seems will check this environments in cmake, need write this env variable back.
+    if env_name == "ASCEND_HOME_PATH":
+        os.environ["ASCEND_HOME_PATH"] = env_variable
+    cmake_args += [f"-D{env_name}={env_variable}"]
+    return cmake_args
 
 
 class CMakeExtension(Extension):
@@ -69,6 +90,8 @@ class CMakeBuild(build_ext):
             f"-DCMAKE_BUILD_TYPE={cfg}",  # not used on MSVC, but no harm
             f"-DTORCH_CMAKE_PREFIX_PATH={torch.utils.cmake_prefix_path}",
         ]
+        # find PYTHON_EXECUTABLE
+        check_or_set_default_env(cmake_args, "PYTHON_EXECUTABLE", sys.executable)
         build_args = []
 
         minimal_build_env = os.environ.get("ARCTIC_MINIMAL_BUILD",
@@ -151,6 +174,13 @@ class CMakeBuild(build_ext):
         subprocess.run(["cmake", "--build", ".", *build_args],
                        cwd=build_temp,
                        check=True)
+    
+    def run(self):
+        # First, ensure ACLNN custom-ops is built and installed.
+        self.run_command("build_aclnn")
+
+        # Then, run the standard build_ext command to compile the extensions
+        super().run()
 
 
 class CompileGrpc(_build_py):
@@ -165,6 +195,24 @@ class CompileGrpc(_build_py):
         # Run the original build_py command
         _build_py.run(self)
 
+class build_and_install_aclnn(Command):
+    description = "Build and install AclNN by running build_aclnn.sh"
+    user_options = []
+
+    def initialize_options(self):
+        pass
+
+    def finalize_options(self):
+        pass
+
+    def run(self):
+        try:
+            print("Running bash build_aclnn.sh ...")
+            subprocess.check_call(["bash", "csrc/ascendC/build_aclnn.sh", ROOT_DIR, os.getenv("SOC_VERSION", None)])
+            print("build_aclnn.sh executed successfully!")
+        except subprocess.CalledProcessError as e:
+            print(f"Error running build_aclnn.sh: {e}")
+            raise SystemExit(e.returncode)
 
 ext_modules=[]
 
@@ -182,6 +230,7 @@ setup(
     ext_modules=ext_modules,
     cmdclass={
         "build_ext": CMakeBuild,
-        'build_py': CompileGrpc
+        'build_py': CompileGrpc,
+        "build_aclnn": build_and_install_aclnn
     },
 )

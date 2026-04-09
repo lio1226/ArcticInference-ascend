@@ -1,0 +1,1275 @@
+# Copyright 2025 Snowflake Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import contextlib
+import copy
+import gc
+import time
+from typing import Any, Optional, TYPE_CHECKING, Union
+
+import numpy as np
+import torch
+from tqdm import tqdm
+
+import vllm.distributed.parallel_state as parallel_state
+import vllm.envs as envs
+from vllm.config import VllmConfig
+from vllm.distributed.parallel_state import (get_pp_group, get_tp_group,
+                                             is_global_first_rank)
+from vllm.sequence import IntermediateTensors
+from vllm.v1.attention.backend import CommonAttentionMetadata
+from vllm.v1.outputs import (EMPTY_MODEL_RUNNER_OUTPUT, ModelRunnerOutput,
+                              SamplerOutput)
+from vllm.v1.sample.metadata import SamplingMetadata
+from vllm.v1.sample.rejection_sampler import MAX_SPEC_LEN, RejectionSampler
+from vllm.v1.spec_decode.metadata import SpecDecodeMetadata
+from vllm.v1.utils import record_function_or_nullcontext
+from vllm.v1.worker.gpu_model_runner import (
+    logger,
+    AsyncGPUModelRunnerOutput,
+)
+from vllm.v1.structured_output.utils import apply_grammar_bitmask
+
+if TYPE_CHECKING:
+    from vllm.v1.core.sched.output import SchedulerOutput
+
+
+from vllm_ascend.worker.model_runner_v1 import NPUModelRunner
+
+from arctic_inference.patching import ArcticPatch
+from arctic_inference.suffix_decoding import (SuffixDecodingCache,
+                                              SuffixDecodingDraft)
+from arctic_inference.vllm.spec_dec.arctic_proposer import (ArcticProposer,
+                                                            SuffixProposer)
+
+
+class ModelRunnerPatch(ArcticPatch[NPUModelRunner]):
+    """
+    Rebased NPUModelRunner
+    """
+
+    _orig_propose_draft_token_ids = NPUModelRunner.propose_draft_token_ids
+    _orig_init = NPUModelRunner.__init__
+    _orig_execute_model = NPUModelRunner.execute_model
+    _orig_bookkeeping_sync = NPUModelRunner._bookkeeping_sync
+    _orig_sample_tokens = NPUModelRunner.sample_tokens
+
+    def __init__(
+        self,
+        vllm_config: VllmConfig,
+        device: torch.device,
+    ):
+        self.use_ulysses = False
+
+        arctic_methods = ("arctic", "suffix", "mlp_speculator")
+        is_arctic_spec = (vllm_config.speculative_config is not None and 
+                          vllm_config.speculative_config.method in arctic_methods)
+
+        arctic_speculative_config = None
+        if is_arctic_spec:
+            arctic_speculative_config = vllm_config.speculative_config
+            vllm_config.speculative_config = None
+
+        self._orig_init(vllm_config, device)
+
+        self._suffix_cache: Optional[SuffixDecodingCache] = None
+        
+        if is_arctic_spec:
+            self.vllm_config.speculative_config = arctic_speculative_config
+            self.speculative_config = arctic_speculative_config
+            self.num_spec_tokens = getattr(self.speculative_config, 
+                                           "num_speculative_tokens", 0)
+
+            if not hasattr(self, "draft_token_ids_cpu") or self.draft_token_ids_cpu is None:
+                self.draft_token_ids_event = torch.Event()
+                self.draft_token_ids_copy_stream = torch.cuda.Stream()
+                self.draft_token_ids_cpu = torch.empty(
+                    (self.max_num_reqs, self.num_spec_tokens),
+                    dtype=torch.int64,
+                    device="cpu",
+                    pin_memory=self.pin_memory,
+                )
+
+            if (self.use_async_scheduling
+                    and self.speculative_config.method in ("arctic", "mlp_speculator", "suffix")):
+                if not hasattr(self, "valid_sampled_token_count_cpu") or self.valid_sampled_token_count_cpu is None:
+                    self.valid_sampled_token_count_event = torch.Event()
+                    self.valid_sampled_token_count_copy_stream = torch.cuda.Stream()
+                    self.valid_sampled_token_count_cpu = torch.empty(
+                        self.max_num_reqs,
+                        dtype=torch.int64,
+                        device="cpu",
+                        pin_memory=self.pin_memory,
+                    )
+
+            if get_pp_group().is_last_rank:
+                if self.speculative_config.method in ("arctic", "mlp_speculator"):
+                    self.drafter = ArcticProposer(self.vllm_config)
+                elif self.speculative_config.method == "suffix":
+                    self.drafter = SuffixProposer()
+                else:
+                    raise ValueError(f"Unknown speculative decoding method: {self.speculative_config.method}")
+                
+                self.rejection_sampler = RejectionSampler(self.sampler)
+
+        if (self.speculative_config is not None and 
+                getattr(self.speculative_config, "enable_suffix_decoding", False)):
+            
+            if self.speculative_config.method not in arctic_methods:
+                raise ValueError(
+                    "Suffix decoding is only supported with the 'arctic', "
+                    "'mlp_speculator' or 'suffix' spec decoding methods."
+                )
+            spec_cfg = self.speculative_config
+            self._suffix_cache = SuffixDecodingCache(
+                max_tree_depth=spec_cfg.suffix_cache_max_depth,
+                max_cached_requests=spec_cfg.suffix_cache_max_requests
+            )
+
+        # Async suffix decoding infrastructure: a dedicated CUDA stream and
+        # pinned buffer for copying sampled token IDs to CPU *without*
+        # serialising behind Arctic GPU drafting work on the default stream.
+        if self._suffix_cache is not None and self.use_async_scheduling:
+            self.suffix_copy_stream = torch.cuda.Stream()
+            self.suffix_copy_done_event = torch.Event()
+            max_gen_len = 1 + self.num_spec_tokens
+            self.suffix_sampled_ids_pinned = torch.empty(
+                (self.max_num_reqs, max_gen_len),
+                dtype=torch.int64,
+                device="cpu",
+                pin_memory=self.pin_memory,
+            )
+            # Pinned buffer for suffix merge results.  Using pinned memory
+            # for H2C copies avoids the implicit default-stream
+            # synchronisation that cudaMemcpyAsync performs with pageable
+            # (non-pinned) source memory.  Without this, the merge step
+            # blocks the CPU until ALL pending GPU work (including Arctic
+            # drafting) completes, destroying the async overlap.
+            self._suffix_merge_pinned = torch.zeros(
+                (self.max_num_reqs, self.num_spec_tokens),
+                dtype=torch.int64,
+                device="cpu",
+                pin_memory=self.pin_memory,
+            )
+
+        # Pre-allocated GPU buffer for the merged draft tensor.
+        # Avoids per-step F.pad / torch.zeros allocations in the async
+        # Arctic drafting path (propose_draft_token_ids + suffix merge).
+        # Shape: [max_num_reqs, num_spec_tokens], int64 (matches
+        # draft_token_ids_cpu for zero-cost _copy_draft_token_ids_to_cpu).
+        if (self.speculative_config is not None
+                and self.use_async_scheduling
+                and self.speculative_config.method
+                    in ("arctic", "mlp_speculator")):
+            self._draft_merged_gpu = torch.zeros(
+                (self.max_num_reqs, self.num_spec_tokens),
+                dtype=torch.int64, device=self.device,
+            )
+
+        # Pre-allocated pinned index buffer for suffix merge overlay.
+        # Avoids per-step torch.tensor(...).pin_memory() allocations.
+        if self._suffix_cache is not None and self.use_async_scheduling:
+            self._suffix_index_pinned = torch.empty(
+                self.max_num_reqs, dtype=torch.long,
+                device="cpu", pin_memory=self.pin_memory,
+            )
+
+        # Per-request response tokens for suffix pattern building in async
+        # mode.  In async scheduling, _bookkeeping_sync writes -1 placeholders
+        # to token_ids_cpu instead of real values, corrupting the pattern that
+        # propose_suffix_draft_token_ids reads.  We keep a clean copy here.
+        self._suffix_response_tokens: dict[str, list[int]] = {}
+
+        # Actual draft lengths per request from the previous step.  Used
+        # by execute_model to trim the scheduler's spec token allocation
+        # down to the real draft width, and communicated back to the
+        # scheduler (via scheduler_output._actual_draft_lens) so
+        # _update_after_schedule can set dynamic placeholder counts.
+        self._prev_actual_draft_lens: dict[str, int] = {}
+
+        # Backup-token buffer used by suffix-only async rejection sampling.
+        # The arctic proposer has its own buffer; this one covers the case
+        # where no arctic drafter is present.
+        self._suffix_backup_tokens_gpu: Optional[torch.Tensor] = None
+        if (self._suffix_cache is not None
+                and self.use_async_scheduling
+                and self.speculative_config.method not in ("arctic",
+                                                           "mlp_speculator")):
+            self._suffix_backup_tokens_gpu = torch.zeros(
+                self.max_num_reqs, dtype=torch.int32, device=self.device,
+            )
+
+    def _suffix_only_rejection_sample(
+        self,
+        sampled_token_ids: torch.Tensor,
+        common_attn_metadata: "CommonAttentionMetadata",
+    ) -> None:
+        """Rejection-sample accepted tokens for suffix-only async scheduling.
+
+        EAGLE / arctic do this inside propose_draft_token_ids via
+        prepare_next_token_ids_padded.  For suffix-only there is no
+        drafter with that method, so we call the same Triton kernel
+        directly and feed the results into _copy_valid_sampled_token_count.
+        """
+        from vllm.triton_utils import triton
+        from vllm.v1.spec_decode.utils import (
+            eagle_prepare_next_token_padded_kernel,
+        )
+
+        num_reqs = self.input_batch.num_reqs
+        batch_size, num_tokens = sampled_token_ids.shape
+        device = sampled_token_ids.device
+
+        # Compute backup tokens (last accepted token per request) on CPU,
+        # then copy to GPU in one shot to avoid per-element synchronisation.
+        backup = self._suffix_backup_tokens_gpu
+        assert backup is not None
+        backup_np = np.empty(num_reqs, dtype=np.int32)
+        for i in range(num_reqs):
+            req_id = self.input_batch.req_ids[i]
+            seq_len = int(common_attn_metadata.seq_lens_cpu[i].item())
+            backup_np[i] = self.requests[req_id].get_token_id(seq_len)
+        # Copy directly from CPU numpy-backed tensor to GPU; avoids
+        # creating an intermediate GPU tensor via .to(device).
+        backup[:num_reqs].copy_(
+            torch.from_numpy(backup_np), non_blocking=True,
+        )
+
+        next_token_ids = torch.empty(batch_size, dtype=torch.int32,
+                                     device=device)
+        valid_counts = torch.empty(batch_size, dtype=torch.int32,
+                                   device=device)
+
+        BLOCK_SIZE_TOKENS = triton.next_power_of_2(num_tokens)
+        eagle_prepare_next_token_padded_kernel[(batch_size,)](
+            sampled_token_ids,
+            self.discard_request_mask.gpu,
+            backup,
+            next_token_ids,
+            valid_counts,
+            self.model_config.get_vocab_size(),
+            num_tokens,
+            batch_size,
+            sampled_token_ids.stride(0),
+            BLOCK_SIZE_TOKENS=BLOCK_SIZE_TOKENS,
+        )
+
+        self._copy_valid_sampled_token_count(next_token_ids, valid_counts)
+
+    @torch.inference_mode()
+    def execute_model(
+        self,
+        scheduler_output: "SchedulerOutput",
+        intermediate_tensors: Optional[IntermediateTensors] = None,
+    ) -> Union[
+        ModelRunnerOutput, AsyncGPUModelRunnerOutput, IntermediateTensors
+    ]:
+        num_scheduled_tokens = getattr(scheduler_output, "total_num_scheduled_tokens", None)
+        if num_scheduled_tokens is None:
+            try:
+                num_scheduled_tokens = int(
+                    sum(scheduler_output.num_scheduled_tokens.values()) 
+                )
+            except Exception:
+                num_scheduled_tokens = 0
+
+        use_shift_model = (
+            getattr(self, "use_ulysses", False)
+            and getattr(self, "shift_model", None) is not None
+            and num_scheduled_tokens <= int(getattr(self, "shift_parallel_threshold", 0))
+        )
+
+        if not use_shift_model:
+            return self._orig_execute_model(scheduler_output, intermediate_tensors)
+
+        orig_model = self.model
+        cc = self.vllm_config.compilation_config
+        base_ctx = cc.static_forward_context
+        shift_ctx = getattr(self, 'shift_forward_context', None)
+        try:
+            self.model = self.shift_model
+            if shift_ctx is not None:
+                cc.static_forward_context = shift_ctx
+
+            result = self._orig_execute_model(scheduler_output, intermediate_tensors)
+        finally:
+            self.model = orig_model
+            cc.static_forward_context = base_ctx
+        return result
+
+    @torch.inference_mode
+    def sample_tokens(self, grammar_output):
+        """Wrapper around base sample_tokens for arctic async spec decode.
+
+        Saves execute_model_state before the base clears it, then handles
+        the 'not-fits-in-drafter' case that the base only handles for Eagle.
+        """
+        _arctic_saved_state = None
+        if (self.execute_model_state is not None
+                and self.speculative_config is not None
+                and self.speculative_config.method
+                    in ("arctic", "mlp_speculator", "suffix")
+                and self.use_async_scheduling):
+            _arctic_saved_state = (
+                self.execute_model_state.scheduler_output,
+                self.execute_model_state.spec_decode_common_attn_metadata,
+            )
+
+        result = self._orig_sample_tokens(grammar_output)
+
+        # If _arctic_async_sampled_tensor was stashed by _bookkeeping_sync
+        # but never consumed by propose_draft_token_ids, this is the
+        # not-fits-in-drafter case.  Mirror Eagle's handling: call
+        # _copy_valid_sampled_token_count and set draft tokens to zeros.
+        stashed = getattr(self, '_arctic_async_sampled_tensor', None)
+        if stashed is not None:
+            del self._arctic_async_sampled_tensor
+            if _arctic_saved_state is not None:
+                scheduler_output, common_attn_meta = _arctic_saved_state
+                self._arctic_handle_not_fits(
+                    stashed, scheduler_output, common_attn_meta)
+
+        return result
+
+    def _arctic_handle_not_fits(
+        self,
+        sampled_token_ids: torch.Tensor,
+        scheduler_output: "SchedulerOutput",
+        common_attn_metadata,
+    ) -> None:
+        """Mirror Eagle's not-fits-in-drafter path for arctic async.
+
+        When the input is too long for the drafter but spec decode is
+        active, Eagle still calls prepare_next_token_ids_padded /
+        _copy_valid_sampled_token_count and sets draft tokens to zeros.
+        Without this, _get_valid_sampled_token_count returns stale counts
+        and _prepare_input_ids scatters -1 placeholders into the
+        embedding layer.
+        """
+        if (hasattr(self, 'drafter')
+                and hasattr(self.drafter, 'prepare_next_token_ids_padded')
+                and common_attn_metadata is not None):
+            next_token_ids, valid_sampled_tokens_count = (
+                self.drafter.prepare_next_token_ids_padded(
+                    common_attn_metadata,
+                    sampled_token_ids,
+                    self.requests,
+                    self.input_batch,
+                    self.discard_request_mask.gpu,
+                )
+            )
+            self._copy_valid_sampled_token_count(
+                next_token_ids, valid_sampled_tokens_count)
+        else:
+            # Fallback for drafters without prepare_next_token_ids_padded
+            # (e.g. suffix-only).  Compute valid counts with PyTorch ops.
+            mask = sampled_token_ids != -1
+            valid_counts = mask.sum(dim=1)
+            batch_size = sampled_token_ids.shape[0]
+            col_indices = torch.arange(
+                sampled_token_ids.shape[1],
+                device=sampled_token_ids.device,
+            ).unsqueeze(0).expand_as(sampled_token_ids)
+            last_valid_col = (
+                col_indices.masked_fill(~mask, -1).max(dim=1).values)
+            last_valid_col = last_valid_col.clamp(min=0)
+            next_token_ids = sampled_token_ids[
+                torch.arange(batch_size,
+                             device=sampled_token_ids.device),
+                last_valid_col,
+            ]
+            self._copy_valid_sampled_token_count(
+                next_token_ids, valid_counts)
+
+        # Zero draft tokens -- same as Eagle's not-fits path.
+        self._draft_token_ids = torch.zeros(
+            1, device=self.device, dtype=torch.int32,
+        ).expand(len(self.input_batch.req_ids), self.num_spec_tokens)
+        self._copy_draft_token_ids_to_cpu(
+            scheduler_output, zeros_only=True)
+
+    def _bookkeeping_sync(
+        self,
+        scheduler_output: "SchedulerOutput",
+        sampler_output: SamplerOutput,
+        logits: torch.Tensor | None,
+        hidden_states: torch.Tensor,
+        num_scheduled_tokens: int,
+        spec_decode_metadata: SpecDecodeMetadata | None,
+    ):
+        """Wrap base _bookkeeping_sync to handle arctic async spec decode.
+
+        In the base vLLM code, only Eagle-style drafters run *before*
+        bookkeeping (setting prev_sampled_token_ids via
+        _copy_valid_sampled_token_count).  Arctic/suffix drafting runs
+        *after* bookkeeping, so prev_sampled_token_ids is still None
+        when bookkeeping checks ``assert sampled_token_ids.shape[-1] == 1``.
+
+        We fix this by:
+          1. Saving the GPU sampled tensor for propose_draft_token_ids.
+          2. Setting prev_sampled_token_ids to a placeholder so the
+             assertion is skipped.  The real value will be written by
+             _copy_valid_sampled_token_count inside propose_draft_token_ids
+             (fits case) or sample_tokens (not-fits case).
+        """
+        sampled_token_ids = sampler_output.sampled_token_ids
+        if (self.use_async_scheduling
+                and self.speculative_config is not None
+                and self.speculative_config.method
+                    in ("arctic", "mlp_speculator", "suffix")
+                and spec_decode_metadata is not None
+                and sampled_token_ids.shape[-1] > 1
+                and self.input_batch.prev_sampled_token_ids is None):
+            # Stash the full GPU tensor so propose_draft_token_ids can
+            # pick it up later (it normally only receives an empty list
+            # in the post-bookkeeping path).
+            self._arctic_async_sampled_tensor = sampled_token_ids
+            # Placeholder: first column only (bonus token per request).
+            # Prevents the assertion from firing; the correct value will
+            # be overwritten by _copy_valid_sampled_token_count shortly.
+            self.input_batch.prev_sampled_token_ids = (
+                sampled_token_ids[:, :1])
+
+        return self._orig_bookkeeping_sync(
+            scheduler_output, sampler_output, logits, hidden_states,
+            num_scheduled_tokens, spec_decode_metadata)
+
+    def propose_draft_token_ids(
+        self,
+        scheduler_output: "SchedulerOutput",
+        sampled_token_ids: torch.Tensor | list[list[int]],
+        sampling_metadata: SamplingMetadata,
+        hidden_states: torch.Tensor,
+        sample_hidden_states: torch.Tensor,
+        aux_hidden_states: list[torch.Tensor] | None,
+        spec_decode_metadata: SpecDecodeMetadata | None,
+        common_attn_metadata: CommonAttentionMetadata,
+    ) -> list[list[int]] | torch.Tensor:
+        # In async mode, the base vLLM dispatches arctic to the
+        # post-bookkeeping path which passes valid_sampled_token_ids
+        # (an empty list for async).  Recover the stashed GPU tensor
+        # so the fast async drafting path below can activate.
+        if (isinstance(sampled_token_ids, list)
+                and len(sampled_token_ids) == 0
+                and hasattr(self, '_arctic_async_sampled_tensor')):
+            sampled_token_ids = self._arctic_async_sampled_tensor
+            del self._arctic_async_sampled_tensor
+
+        # Compute the maximum number of requests to draft for.
+        # When disable_by_batch_size is set and the batch exceeds it,
+        # we still draft for the first N requests instead of disabling
+        # entirely.  This avoids the stale-data crash that occurs when
+        # drafting is fully disabled one step and re-enabled the next.
+        batch_size = len(self.input_batch.req_ids)
+        draft_limit = batch_size  # default: draft for all
+        if (
+            self.speculative_config
+            and self.speculative_config.disable_by_batch_size
+            and batch_size > self.speculative_config.disable_by_batch_size
+        ):
+            draft_limit = self.speculative_config.disable_by_batch_size
+
+        use_async_path = (
+            self.speculative_config.method in ("arctic", "mlp_speculator")
+            and isinstance(sampled_token_ids, torch.Tensor)
+            and self.use_async_scheduling
+            and common_attn_metadata is not None
+        )
+
+        if use_async_path:
+            assert isinstance(sampled_token_ids, torch.Tensor)
+            
+            next_token_ids, valid_sampled_tokens_count = (
+                self.drafter.prepare_next_token_ids_padded(
+                    common_attn_metadata,
+                    sampled_token_ids,
+                    self.requests,
+                    self.input_batch,
+                    self.discard_request_mask.gpu,
+                )
+            )
+            self._copy_valid_sampled_token_count(
+                next_token_ids, valid_sampled_tokens_count
+            )
+
+            target_hidden_states = self.drafter.prepare_hidden_states(
+                sample_hidden_states=sample_hidden_states,
+                sampled_token_ids=sampled_token_ids,
+                spec_decode_metadata=spec_decode_metadata,
+            )
+
+            # Only draft for the first draft_limit requests.
+            raw_draft = self.drafter.propose(
+                context_token_ids=next_token_ids[:draft_limit],
+                previous_hidden_states=target_hidden_states[:draft_limit],
+                num_predict_tokens=self.drafter.model.n_predict,
+            )
+
+            # Use pre-allocated GPU buffer when available.  This avoids
+            # per-step F.pad + torch.zeros allocations.  The buffer is
+            # [max_num_reqs, num_spec_tokens] so a single zero_() +
+            # copy_() handles both width and batch padding in one shot.
+            merged_buf = getattr(self, '_draft_merged_gpu', None)
+            if merged_buf is not None:
+                draft = merged_buf[:batch_size]
+                draft.zero_()
+                rd_rows, rd_cols = raw_draft.shape
+                draft[:rd_rows, :rd_cols].copy_(raw_draft)
+            else:
+                draft = raw_draft
+                if draft.shape[1] < self.num_spec_tokens:
+                    draft = torch.nn.functional.pad(
+                        draft,
+                        (0, self.num_spec_tokens - draft.shape[1]),
+                        value=0,
+                    )
+                if draft_limit < batch_size:
+                    full_draft = torch.zeros(
+                        batch_size, draft.shape[1],
+                        dtype=draft.dtype, device=draft.device,
+                    )
+                    full_draft[:draft_limit] = draft
+                    draft = full_draft
+            return draft
+
+        if isinstance(sampled_token_ids, torch.Tensor):
+            vocab_size = self.model_config.get_vocab_size()
+            sampled_token_ids_list = [
+                [t for t in seq if t != -1 and t < vocab_size]
+                for seq in sampled_token_ids.tolist()
+            ]
+            sampled_token_ids_tensor = sampled_token_ids
+        else:
+            sampled_token_ids_list = sampled_token_ids
+            sampled_token_ids_tensor = None
+
+        arctic_spec_token_ids = None
+        suffix_spec_token_ids = None
+
+        if self.speculative_config.method in ("arctic", "mlp_speculator"):
+            if sampled_token_ids_tensor is None:
+                import numpy as np
+                sampled_token_ids_tensor = torch.tensor(sampled_token_ids_list, device=self.device)
+
+            previous_hidden_states = self.drafter.prepare_hidden_states(
+                sample_hidden_states=sample_hidden_states,
+                sampled_token_ids=sampled_token_ids_tensor,
+                spec_decode_metadata=spec_decode_metadata,
+            )
+
+            next_token_ids = self.drafter.prepare_next_token_ids_cpu(
+                sampled_token_ids_list,
+                self.requests,
+                self.input_batch,
+                scheduler_output.num_scheduled_tokens,
+            )
+            
+            # Only draft for the first draft_limit requests.
+            arctic_output_tensor = self.drafter.propose(
+                context_token_ids=next_token_ids[:draft_limit],
+                previous_hidden_states=previous_hidden_states[:draft_limit],
+                num_predict_tokens=self.drafter.model.n_predict,
+            )
+            
+            arctic_spec_token_ids = arctic_output_tensor.tolist()
+            # Pad with empty lists for requests beyond draft_limit.
+            if draft_limit < batch_size:
+                arctic_spec_token_ids.extend(
+                    [] for _ in range(batch_size - draft_limit)
+                )
+
+        if self._suffix_cache is not None:
+            self._update_suffix_cache(sampled_token_ids_list)
+            results = self.propose_suffix_draft_token_ids(sampled_token_ids_list)
+            
+            suffix_spec_token_ids = []
+            min_score = 0 if self.speculative_config.method == "suffix" \
+                else self.drafter.model.n_predict
+                
+            for result in results:
+                if result.score >= min_score:
+                    suffix_spec_token_ids.append(result.token_ids)
+                else:
+                    suffix_spec_token_ids.append([])
+
+        spec_token_ids = None
+        if suffix_spec_token_ids is not None and arctic_spec_token_ids is not None:
+            spec_token_ids = [
+                s_tokens if s_tokens else a_tokens
+                for s_tokens, a_tokens in zip(suffix_spec_token_ids, arctic_spec_token_ids)
+            ]
+        elif suffix_spec_token_ids is not None:
+            spec_token_ids = suffix_spec_token_ids
+        elif arctic_spec_token_ids is not None:
+            spec_token_ids = arctic_spec_token_ids
+        else:
+            spec_token_ids = self._orig_propose_draft_token_ids(
+                scheduler_output,
+                sampled_token_ids_list,
+                sampling_metadata,
+                hidden_states,
+                sample_hidden_states,
+                aux_hidden_states,
+                spec_decode_metadata,
+                common_attn_metadata,
+            )
+
+        if spec_token_ids is None:
+             spec_token_ids = [[] for _ in range(len(self.input_batch.req_ids))]
+
+        # For async scheduling the base _prepare_input_ids asserts that
+        # _draft_token_ids is a torch.Tensor and uses it to scatter draft
+        # tokens into the input.  If we reached here (non-async code path)
+        # while async scheduling is active we must:
+        #   1. Convert the list-of-lists draft tokens to a padded tensor.
+        #   2. Call _copy_valid_sampled_token_count so the next step's
+        #      _get_valid_sampled_token_count returns correct counts.
+        if (self.use_async_scheduling
+                and isinstance(spec_token_ids, list)
+                and isinstance(sampled_token_ids, torch.Tensor)):
+            # --- _copy_valid_sampled_token_count ---
+            if (hasattr(self, 'drafter')
+                    and hasattr(self.drafter, 'prepare_next_token_ids_padded')
+                    and common_attn_metadata is not None):
+                next_tok, valid_cnt = (
+                    self.drafter.prepare_next_token_ids_padded(
+                        common_attn_metadata,
+                        sampled_token_ids,
+                        self.requests,
+                        self.input_batch,
+                        self.discard_request_mask.gpu,
+                    ))
+                self._copy_valid_sampled_token_count(next_tok, valid_cnt)
+            else:
+                # Manual fallback (suffix-only drafter).
+                mask = sampled_token_ids != -1
+                valid_cnt = mask.sum(dim=1)
+                _bs = sampled_token_ids.shape[0]
+                cols = torch.arange(
+                    sampled_token_ids.shape[1],
+                    device=sampled_token_ids.device,
+                ).unsqueeze(0).expand_as(sampled_token_ids)
+                last_col = cols.masked_fill(~mask, -1).max(dim=1).values
+                last_col = last_col.clamp(min=0)
+                next_tok = sampled_token_ids[
+                    torch.arange(_bs, device=sampled_token_ids.device),
+                    last_col,
+                ]
+                self._copy_valid_sampled_token_count(next_tok, valid_cnt)
+
+            # --- Convert list[list[int]] -> padded tensor ---
+            padded = torch.zeros(
+                batch_size, self.num_spec_tokens,
+                dtype=torch.int32, device=self.device,
+            )
+            for i, tokens in enumerate(spec_token_ids):
+                length = min(len(tokens), self.num_spec_tokens)
+                if length > 0:
+                    padded[i, :length] = torch.tensor(
+                        tokens[:length], dtype=torch.int32,
+                        device=self.device)
+            spec_token_ids = padded
+
+        return spec_token_ids
+
+    def _update_suffix_cache(self, sampled_token_ids: list[list[int]]) -> None:
+        seen_req_ids = set()
+        for i, sampled_ids in enumerate(sampled_token_ids):
+            req_id = self.input_batch.req_ids[i]
+            seen_req_ids.add(req_id)
+
+            if not sampled_ids:
+                continue
+
+            index = self.input_batch.req_id_to_index[req_id]
+            is_new = req_id not in self._suffix_cache.active_requests
+            if is_new:
+                if req_id in self._suffix_cache.cached_requests:
+                    self._suffix_cache.evict_cached_response(req_id)
+                num_prompt_tokens = self.input_batch.num_prompt_tokens[index]
+                prompt_token_ids = self.input_batch.token_ids_cpu[index, :num_prompt_tokens]
+                self._suffix_cache.start_request(req_id, prompt_token_ids.tolist())
+                self._suffix_response_tokens[req_id] = []
+
+            self._suffix_cache.add_active_response(req_id, sampled_ids)
+            self._suffix_response_tokens[req_id].extend(sampled_ids)
+
+        stopped_ids = []
+        for req_id in list(self._suffix_cache.active_requests):
+            if req_id not in seen_req_ids:
+                self._suffix_cache.stop_request(req_id)
+                self._suffix_response_tokens.pop(req_id, None)
+                stopped_ids.append(req_id)
+
+    def propose_suffix_draft_token_ids(
+        self,
+        sampled_token_ids: list[list[int]],
+    ) -> list[SuffixDecodingDraft]:
+        config = self.speculative_config
+        results = []
+        for i, sampled_ids in enumerate(sampled_token_ids):
+            num_sampled_ids = len(sampled_ids)
+            if not num_sampled_ids:
+                results.append(SuffixDecodingDraft())
+                continue
+
+            req_id = self.input_batch.req_ids[i]
+            index = self.input_batch.req_id_to_index[req_id]
+
+            # In async mode, token_ids_cpu contains -1 placeholders at
+            # decoded positions (written by _bookkeeping_sync).  Build the
+            # pattern from the clean _suffix_response_tokens instead.
+            if (self.use_async_scheduling
+                    and req_id in self._suffix_response_tokens):
+                response = self._suffix_response_tokens[req_id]
+                num_prompt = int(
+                    self.input_batch.num_prompt_tokens[index])
+                num_tokens = num_prompt + len(response)
+                if num_tokens >= self.max_model_len:
+                    results.append(SuffixDecodingDraft())
+                    continue
+                # Take up to suffix_cache_max_depth tokens from the tail.
+                depth = config.suffix_cache_max_depth
+                if len(response) >= depth:
+                    pattern = response[-depth:]
+                else:
+                    need = depth - len(response)
+                    prompt_start = max(0, num_prompt - need)
+                    prompt_part = self.input_batch.token_ids_cpu[
+                        index, prompt_start:num_prompt].tolist()
+                    pattern = prompt_part + response
+            else:
+                num_tokens = self.input_batch.num_tokens_no_spec[i]
+                if num_tokens >= self.max_model_len:
+                    results.append(SuffixDecodingDraft())
+                    continue
+                start = max(0, num_tokens - config.suffix_cache_max_depth)
+                pattern = self.input_batch.token_ids_cpu[
+                    i, start:num_tokens].tolist()
+
+            max_spec = min(
+                MAX_SPEC_LEN, self.max_model_len - num_tokens - 1
+            )
+            result = self._suffix_cache.speculate(
+                req_id,
+                pattern,
+                max_spec_tokens=max_spec,
+                max_spec_factor=config.suffix_max_spec_factor,
+                max_spec_offset=config.suffix_max_spec_offset,
+                min_token_prob=config.suffix_min_token_prob,
+            )
+
+            results.append(result)
+
+        return results
+
+
+    def _start_suffix_copy(
+        self,
+        sampled_token_ids: torch.Tensor,
+    ) -> None:
+        """Initiate an async D2H copy of sampled token IDs for suffix decoding.
+
+        Copies ``sampled_token_ids`` to a pinned CPU buffer on a dedicated
+        CUDA stream (``suffix_copy_stream``) that only waits for prior work
+        on the default stream (i.e. sampling).
+
+        **This MUST be called BEFORE launching Arctic GPU work on the default
+        stream** so that the copy is not ordered behind Arctic kernels.  The
+        resulting timeline is::
+
+            Default stream:  [sample] -> [arctic prepare / propose  ...]
+            Suffix stream :  [sample] -> [D2H copy] -> [event]
+            CPU            :                            wait -> suffix logic
+
+        The companion ``_finish_suffix_copy`` synchronises on the copy event
+        and returns the materialised CPU list.
+        """
+        n_rows = sampled_token_ids.shape[0]
+        n_cols = sampled_token_ids.shape[-1]
+        default_stream = torch.cuda.current_stream()
+        with torch.cuda.stream(self.suffix_copy_stream):
+            self.suffix_copy_stream.wait_stream(default_stream)
+            self.suffix_sampled_ids_pinned[:n_rows, :n_cols].copy_(
+                sampled_token_ids, non_blocking=True,
+            )
+            self.suffix_copy_done_event.record()
+        self._suffix_copy_shape = (n_rows, n_cols)
+
+    def _finish_suffix_copy(self) -> list[list[int]]:
+        """Wait for the suffix copy and return sampled token IDs as CPU lists.
+
+        Synchronises on the copy event recorded by ``_start_suffix_copy``,
+        then parses the pinned buffer into ``list[list[int]]``, applying
+        rejection-sampling for spec-decode batches and masking discarded
+        (still-in-prefill) requests.
+        """
+        self.suffix_copy_done_event.synchronize()
+        n_rows, n_cols = self._suffix_copy_shape
+        pinned = self.suffix_sampled_ids_pinned[:n_rows, :n_cols]
+
+        num_reqs = self.input_batch.num_reqs
+        discard_indices = np.nonzero(
+            self.discard_request_mask.np[:num_reqs]
+        )[0]
+
+        if n_cols == 1:
+            result = pinned.tolist()
+            for i in discard_indices:
+                result[int(i)].clear()
+        else:
+            result, _ = RejectionSampler.parse_output(
+                pinned,
+                self.input_batch.vocab_size,
+                discard_indices,
+            )
+
+        return result
+
+    @torch.inference_mode
+    def sample_tokens(
+        self, grammar_output: "GrammarOutput | None"
+    ) -> Union[ModelRunnerOutput, AsyncGPUModelRunnerOutput, IntermediateTensors]:
+        kv_connector_output = self.kv_connector_output
+        self.kv_connector_output = None
+
+        if self.execute_model_state is None:
+            # Nothing to do (PP non-final rank case), output isn't used.
+            if not kv_connector_output:
+                return None  # noqa
+
+            # In case of PP with kv transfer, we need to pass through the
+            # kv_connector_output
+            if kv_connector_output.is_empty():
+                return EMPTY_MODEL_RUNNER_OUTPUT
+
+            output = copy(EMPTY_MODEL_RUNNER_OUTPUT)
+            output.kv_connector_output = kv_connector_output
+            return output
+
+        # Unpack ephemeral state.
+        (
+            scheduler_output,
+            logits,
+            spec_decode_metadata,
+            spec_decode_common_attn_metadata,
+            hidden_states,
+            sample_hidden_states,
+            aux_hidden_states,
+            attn_metadata,
+            positions,
+            ec_connector_output,
+            cudagraph_stats,
+            batch_desc,
+        ) = self.execute_model_state
+        # Clear ephemeral state.
+        self.execute_model_state = None
+
+        # Apply structured output bitmasks if present.
+        if grammar_output is not None:
+            apply_grammar_bitmask(
+                scheduler_output, grammar_output, self.input_batch, logits
+            )
+
+        with record_function_or_nullcontext("gpu_model_runner: sample"):
+            sampler_output = self._sample(logits, spec_decode_metadata)
+
+        self._draft_token_ids = None
+        self._draft_token_req_ids = None
+        self.input_batch.prev_sampled_token_ids = None
+
+        def propose_draft_token_ids(
+            sampled_token_ids: torch.Tensor | list[np.ndarray],
+        ) -> None:
+            assert spec_decode_common_attn_metadata is not None
+            with record_function_or_nullcontext("gpu_model_runner: draft"):
+                self._draft_token_ids = self.propose_draft_token_ids(
+                    scheduler_output,
+                    sampled_token_ids,
+                    self.input_batch.sampling_metadata,
+                    hidden_states,
+                    sample_hidden_states,
+                    aux_hidden_states,
+                    spec_decode_metadata,
+                    spec_decode_common_attn_metadata,
+                )
+            self._copy_draft_token_ids_to_cpu(scheduler_output)
+
+        # --- Draft proposal orchestration ---
+        #
+        # There are three drafting modes depending on async scheduling and
+        # which drafters are active:
+        #
+        # A) Arctic-only + async:
+        #      Pre-bookkeeping.  Arctic runs entirely on GPU tensors
+        #      (the existing EAGLE-like async path).
+        #
+        # B) Suffix (with or without arctic) + async:
+        #      Pre-bookkeeping.  Uses a *dedicated* suffix_copy_stream so
+        #      that the D2H transfer of sampled token IDs only waits on
+        #      "sampling complete" -- NOT on Arctic GPU work.  Timeline:
+        #
+        #        Default stream:  [sample] -> [arctic GPU work ----------->]
+        #        Suffix  stream:  [sample] -> [D2H copy] -> [event]
+        #        CPU            :                           wait -> suffix
+        #
+        #      At merge time, if any requests need arctic fallback, we
+        #      sync on the arctic result (.tolist()); by then the GPU
+        #      kernels have had the full suffix-CPU window to finish.
+        #
+        # C) Non-async (any combination):
+        #      Post-bookkeeping.  propose_draft_token_ids handles everything
+        #      using CPU valid_sampled_token_ids from bookkeeping.
+
+        has_suffix = self._suffix_cache is not None
+        is_arctic_method = (
+            self.speculative_config is not None
+            and self.speculative_config.method in ("arctic", "mlp_speculator")
+        )
+        input_fits_in_drafter = spec_decode_common_attn_metadata is not None
+        sampled_token_ids = sampler_output.sampled_token_ids
+
+        # Determine if we should use async pre-bookkeeping drafting.
+        use_async_spec = (
+            self.use_async_scheduling
+            and self.speculative_config is not None
+            and (is_arctic_method or has_suffix)
+            and input_fits_in_drafter
+        )
+
+        if use_async_spec:
+            if is_arctic_method and not has_suffix:
+                # (A) Arctic-only async: use existing closure which calls
+                #     propose_draft_token_ids (the method) with a GPU tensor
+                #     and triggers the async GPU path internally.
+                propose_draft_token_ids(sampled_token_ids)
+
+                # Track actual draft lengths for next step's allocation.
+                _n_predict = self.drafter.model.n_predict
+                _batch_size = len(self.input_batch.req_ids)
+                _disable_bs = (
+                    self.speculative_config.disable_by_batch_size
+                    if self.speculative_config else None
+                )
+                _draft_limit = _batch_size
+                if _disable_bs and _batch_size > _disable_bs:
+                    _draft_limit = _disable_bs
+                self._prev_actual_draft_lens = {
+                    req_id: _n_predict if i < _draft_limit else 0
+                    for i, req_id in enumerate(self.input_batch.req_ids)
+                }
+                scheduler_output._actual_draft_lens = (
+                    self._prev_actual_draft_lens
+                )
+
+            elif is_arctic_method:
+                # (B) Arctic + suffix async.
+                #     D2H copy of sampled tokens runs on a dedicated
+                #     suffix_copy_stream that only waits for sampling,
+                #     NOT for Arctic GPU kernels enqueued afterwards.
+                #     Suffix CPU work then overlaps with Arctic GPU.
+
+                # Step 1: Initiate async D2H copy before Arctic GPU work.
+                self._start_suffix_copy(sampled_token_ids)
+
+                # Step 2: Launch arctic on the default stream.
+                with record_function_or_nullcontext(
+                    "gpu_model_runner: draft (arctic)"
+                ):
+                    arctic_draft = self.propose_draft_token_ids(
+                        scheduler_output,
+                        sampled_token_ids,
+                        self.input_batch.sampling_metadata,
+                        hidden_states,
+                        sample_hidden_states,
+                        aux_hidden_states,
+                        spec_decode_metadata,
+                        spec_decode_common_attn_metadata,
+                    )
+
+                # Step 3: Wait for D2H copy, then run suffix on CPU.
+                #         This overlaps with remaining Arctic GPU work.
+                with record_function_or_nullcontext(
+                    "gpu_model_runner: draft (suffix)"
+                ):
+                    sampled_cpu = self._finish_suffix_copy()
+                    self._update_suffix_cache(sampled_cpu)
+                    suffix_results = self.propose_suffix_draft_token_ids(
+                        sampled_cpu
+                    )
+
+                    min_score = self.drafter.model.n_predict
+                    suffix_draft = [
+                        result.token_ids if result.score >= min_score
+                        else []
+                        for result in suffix_results
+                    ]
+
+                # Step 4: Merge arctic + suffix results.
+                #         Suffix takes priority when available.
+                #
+                #         The merged result MUST be a torch.Tensor on GPU
+                #         because upstream _prepare_input_ids (next iteration)
+                #         asserts isinstance(self._draft_token_ids, torch.Tensor)
+                #         and uses it for on-device scatter.
+
+                # Collect suffix rows that have results.
+                suffix_indices = [
+                    i for i, s in enumerate(suffix_draft) if s
+                ]
+
+                # arctic_draft is already a [batch, num_spec_tokens]
+                # GPU tensor (from the pre-allocated _draft_merged_gpu
+                # buffer when available, or F.pad fallback).
+                if isinstance(arctic_draft, torch.Tensor):
+                    merged = arctic_draft
+                else:
+                    # Shouldn't happen in async path, but handle
+                    # gracefully.
+                    k = self.num_spec_tokens
+                    n = len(arctic_draft)
+                    pin = self._suffix_merge_pinned[:n, :k]
+                    pin_np = pin.numpy()
+                    pin_np[:] = 0
+                    for i, row in enumerate(arctic_draft):
+                        t = row[:k]
+                        if t:
+                            pin_np[i, :len(t)] = t
+                    merged = pin.to(
+                        device=self.device, non_blocking=True)
+
+                if merged.shape[1] < self.num_spec_tokens:
+                    merged = torch.nn.functional.pad(
+                        merged,
+                        (0, self.num_spec_tokens - merged.shape[1]),
+                        value=0,
+                    )
+
+                # Batch-overwrite rows that have suffix results.
+                # CRITICAL: use the pre-allocated *pinned* merge
+                # buffer so that cudaMemcpyAsync does NOT synchronise
+                # the default stream.  With pageable (non-pinned)
+                # memory CUDA must sync the stream first, blocking the
+                # CPU until Arctic GPU work finishes -- destroying
+                # the async overlap.
+                width = merged.shape[1]
+                if suffix_indices:
+                    n_sfx = len(suffix_indices)
+                    overlay_pin = \
+                        self._suffix_merge_pinned[:n_sfx, :width]
+                    overlay_np = overlay_pin.numpy()
+                    overlay_np[:] = 0
+                    for j, idx in enumerate(suffix_indices):
+                        s = suffix_draft[idx]
+                        slen = min(len(s), width)
+                        overlay_np[j, :slen] = s[:slen]
+                    # Pinned H2C -- truly non-blocking.
+                    overlay_t = overlay_pin.to(
+                        device=self.device, non_blocking=True)
+                    # Use pre-allocated pinned index buffer when
+                    # available to avoid per-step allocation.
+                    idx_pinned = getattr(
+                        self, '_suffix_index_pinned', None)
+                    if idx_pinned is not None:
+                        idx_pin = idx_pinned[:n_sfx]
+                        idx_pin[:] = torch.tensor(
+                            suffix_indices, dtype=torch.long)
+                    else:
+                        idx_pin = torch.tensor(
+                            suffix_indices, dtype=torch.long
+                        ).pin_memory()
+                    idx_t = idx_pin.to(
+                        device=self.device, non_blocking=True)
+                    merged.index_copy_(0, idx_t, overlay_t)
+
+                self._draft_token_ids = merged
+                self._copy_draft_token_ids_to_cpu(scheduler_output)
+
+                # Track actual draft lengths for next step's allocation.
+                _n_predict = self.drafter.model.n_predict
+                _batch_size = len(self.input_batch.req_ids)
+                _disable_bs = (
+                    self.speculative_config.disable_by_batch_size
+                    if self.speculative_config else None
+                )
+                _draft_limit = _batch_size
+                if _disable_bs and _batch_size > _disable_bs:
+                    _draft_limit = _disable_bs
+                _actual_lens: dict[str, int] = {}
+                for _i, _req_id in enumerate(self.input_batch.req_ids):
+                    _s = (len(suffix_draft[_i])
+                          if _i < len(suffix_draft) else 0)
+                    _a = _n_predict if _i < _draft_limit else 0
+                    # Suffix takes priority when available.
+                    _actual_lens[_req_id] = _s if _s > 0 else _a
+                self._prev_actual_draft_lens = _actual_lens
+                scheduler_output._actual_draft_lens = _actual_lens
+
+            else:
+                # (B2) Suffix-only async.
+                #      No Arctic GPU work to overlap with, so skip the
+                #      copy stream (its overhead exceeds the marginal
+                #      overlap with the lightweight rejection kernel).
+                #      Instead: rejection sample → parse tokens directly
+                #      → suffix CPU work → build GPU tensor via pinned buf.
+                self._suffix_only_rejection_sample(
+                    sampled_token_ids,
+                    spec_decode_common_attn_metadata,
+                )
+
+                # Parse sampled tokens to CPU lists.  .cpu() syncs the
+                # default stream (waits for the rejection kernel, which
+                # is lightweight), then parse_output performs CPU-side
+                # rejection to extract accepted token IDs.
+                with record_function_or_nullcontext(
+                    "gpu_model_runner: draft (suffix)"
+                ):
+                    num_reqs = self.input_batch.num_reqs
+                    discard_indices = np.nonzero(
+                        self.discard_request_mask.np[:num_reqs]
+                    )[0]
+                    n_cols = sampled_token_ids.shape[-1]
+                    if n_cols == 1:
+                        sampled_cpu = sampled_token_ids.tolist()
+                        for idx in discard_indices:
+                            sampled_cpu[int(idx)].clear()
+                    else:
+                        sampled_cpu, _ = RejectionSampler.parse_output(
+                            sampled_token_ids.cpu(),
+                            self.input_batch.vocab_size,
+                            discard_indices,
+                        )
+
+                    self._update_suffix_cache(sampled_cpu)
+                    suffix_results = self.propose_suffix_draft_token_ids(
+                        sampled_cpu
+                    )
+                    suffix_draft = [
+                        result.token_ids if result.score >= 0
+                        else []
+                        for result in suffix_results
+                    ]
+
+                # Build GPU tensor from suffix lists via pinned buffer.
+                k = self.num_spec_tokens
+                n = len(suffix_draft)
+                pin = self._suffix_merge_pinned[:n, :k]
+                pin_np = pin.numpy()
+                pin_np[:] = 0
+                for i, s in enumerate(suffix_draft):
+                    if s:
+                        slen = min(len(s), k)
+                        pin_np[i, :slen] = s[:slen]
+                self._draft_token_ids = pin.to(
+                    device=self.device, non_blocking=True)
+                self._copy_draft_token_ids_to_cpu(scheduler_output)
+
+                # Track actual draft lengths for next step's allocation.
+                _actual_lens_b2: dict[str, int] = {}
+                for _i, _req_id in enumerate(self.input_batch.req_ids):
+                    _s = (len(suffix_draft[_i])
+                          if _i < len(suffix_draft) else 0)
+                    _actual_lens_b2[_req_id] = _s
+                self._prev_actual_draft_lens = _actual_lens_b2
+                scheduler_output._actual_draft_lens = _actual_lens_b2
+
+        # --- Bookkeeping ---
+        with record_function_or_nullcontext("gpu_model_runner: bookkeep"):
+            (
+                logprobs_lists,
+                valid_sampled_token_ids,
+                prompt_logprobs_dict,
+                req_ids_output_copy,
+                req_id_to_index_output_copy,
+                invalid_req_indices,
+            ) = self._bookkeeping_sync(
+                scheduler_output,
+                sampler_output,
+                logits,
+                hidden_states,
+                scheduler_output.total_num_scheduled_tokens,
+                spec_decode_metadata,
+            )
+
+        # (C) Non-async drafting: run after bookkeeping.
+        # Pass the raw GPU sampled_token_ids tensor (not the cleaned
+        # valid_sampled_token_ids list) so that propose_draft_token_ids
+        # gets a properly shaped 2-D tensor with -1 markers for rejected
+        # tokens.  The method already handles tensors correctly: it
+        # filters out -1 to build the CPU list for
+        # prepare_next_token_ids_cpu and keeps the raw tensor for
+        # prepare_hidden_states.
+        if (
+            self.speculative_config is not None
+            and not use_async_spec
+            and input_fits_in_drafter
+        ):
+            propose_draft_token_ids(sampled_token_ids)
+
+        with record_function_or_nullcontext("gpu_model_runner: eplb"):
+            self.eplb_step()
+
+        with record_function_or_nullcontext("gpu_model_runner: ModelRunnerOutput"):
+            if self.model_config.enable_return_routed_experts:
+                capturer = RoutedExpertsCapturer.get_instance()
+                if capturer is not None:
+                    capturer.save_captured_experts(indices=self.slot_mapping)  # noqa
+                else:
+                    logger.error("RoutedExpertsCapturer not initialized.")
+
+            output = ModelRunnerOutput(
+                req_ids=req_ids_output_copy,
+                req_id_to_index=req_id_to_index_output_copy,
+                sampled_token_ids=valid_sampled_token_ids,
+                logprobs=logprobs_lists,
+                prompt_logprobs_dict=prompt_logprobs_dict,
+                kv_connector_output=kv_connector_output,
+                ec_connector_output=ec_connector_output
+                if self.supports_mm_inputs
+                else None,
+                cudagraph_stats=cudagraph_stats,
+            )
+            # Attach actual draft lengths to the ModelRunnerOutput so the
+            # scheduler can read them reliably in update_from_output.
+            # This survives the async pipeline (scheduler_output attrs
+            # may not due to object lifecycle in the batch queue).
+            output._actual_draft_lens = getattr(
+                scheduler_output, '_actual_draft_lens', None)
+
+        if not self.use_async_scheduling:
+            return output
+
+        with record_function_or_nullcontext(
+            "gpu_model_runner: AsyncGPUModelRunnerOutput"
+        ):
+            async_output = AsyncGPUModelRunnerOutput(
+                model_runner_output=output,
+                sampled_token_ids=sampler_output.sampled_token_ids,
+                logprobs_tensors=sampler_output.logprobs_tensors,
+                invalid_req_indices=invalid_req_indices,
+                async_output_copy_stream=self.async_output_copy_stream,
+                vocab_size=self.input_batch.vocab_size,
+            )
+        with record_function_or_nullcontext(
+            "gpu_model_runner: set_async_sampled_token_ids"
+        ):
+            # Save ref of sampled_token_ids CPU tensor if the batch contains
+            # any requests with sampling params that require output ids.
+            self.input_batch.set_async_sampled_token_ids(
+                async_output.sampled_token_ids_cpu,
+                async_output.async_copy_ready_event,
+            )
+
+        return async_output

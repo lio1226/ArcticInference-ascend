@@ -2,6 +2,7 @@ import torch
 import os
 
 import logging
+from arctic_inference.ops.pypto.sum_lstm import sum_lstm_graph
 
 logger = logging.getLogger(__name__)
 
@@ -116,3 +117,22 @@ def sum_lstm(
     return torch.ops.arctic_inference.sum_lstm_cuda(
         states_4d, z4_4d, prev_cell_d, w_cell, b_cell, w_state, b_state, alpha,
         eps_cell, eps_state, use_fast_gelu)
+
+
+def sum_lstm_pypto(
+    states_4d: torch.Tensor,
+    z4_4d: torch.Tensor,
+    prev_cell_d: torch.Tensor,
+    w_cell: torch.Tensor | None,
+    b_cell: torch.Tensor | None,
+    w_state: torch.Tensor | None,
+    b_state: torch.Tensor | None,
+    state_d: torch.Tensor,
+    cell_d: torch.Tensor,
+    alpha: float,
+    eps_cell: float,
+    eps_state: float,   
+):
+    return sum_lstm_graph(
+            states_4d, z4_4d, prev_cell_d, w_cell, b_cell, w_state, b_state,
+            state_d, cell_d, alpha, eps_cell, eps_state)

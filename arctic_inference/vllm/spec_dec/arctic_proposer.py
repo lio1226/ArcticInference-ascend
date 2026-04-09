@@ -15,7 +15,7 @@
 
 from typing import Optional, Union, List
 
-from vllm.config import VllmConfig
+from vllm.config import VllmConfig, CUDAGraphMode
 from vllm.model_executor.model_loader import get_model
 from vllm.v1.attention.backends.utils import CommonAttentionMetadata
 from vllm.v1.spec_decode.metadata import SpecDecodeMetadata
@@ -24,10 +24,15 @@ from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 from vllm.v1.utils import CpuGpuBuffer 
 from vllm.utils.platform_utils import is_pin_memory_available 
 
+from vllm_ascend.ascend_forward_context import set_ascend_forward_context
+
 import numpy as np
 import torch
 
-from arctic_inference.vllm.spec_dec.arctic_speculator import ArcticMLPSpeculator, ArcticLSTMSpeculator
+from arctic_inference.vllm.spec_dec.arctic_speculator import (
+                                                        ArcticMLPSpeculator, 
+                                                        ArcticLSTMSpeculator,
+                                                        padding_size)
 from arctic_inference.envs import ARCTIC_INFERENCE_SKIP_SPEC_MODEL_CHECK
 
 
@@ -45,6 +50,49 @@ class ArcticProposer:
 
         self.max_batch_size = vllm_config.scheduler_config.max_num_seqs
         self.backup_next_token_ids = None  # type: Optional[CpuGpuBuffer]
+
+        self.max_num_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+        self.hidden_size = int(
+            vllm_config.speculative_config.draft_model_config.hf_text_config.input_hidden_dim
+        )
+        self.dtype = vllm_config.model_config.dtype
+
+    @torch.inference_mode()
+    def dummy_run(
+        self,
+        num_tokens: int,
+        with_prefill: bool = False,
+        in_graph_capturing: bool = False,
+        num_reqs: int = 0,
+        num_tokens_across_dp: Optional[torch.Tensor] = None,
+        aclgraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
+        batch_descriptor=None,
+        dummy_compute_logits=lambda hidden_states: None,
+        is_profile=False
+    ) -> None:
+        num_predict_tokens = self.vllm_config.speculative_config.num_speculative_tokens
+        size = padding_size(self.max_batch_size)
+        input_ids = torch.rand(size, dtype=self.dtype)
+        previous_hidden_states = torch.zeros(
+            (size, self.hidden_size),
+            dtype=self.dtype,
+            device=self.device,
+        )
+        with set_ascend_forward_context(
+                None,
+                self.vllm_config,
+                num_tokens=num_tokens,
+                num_tokens_across_dp=num_tokens_across_dp,
+                num_actual_tokens=0,
+                in_profile_run=is_profile,
+                batch_descriptor=batch_descriptor,
+                aclgraph_runtime_mode=aclgraph_runtime_mode,
+                is_draft_model=True):
+            self.model.generate_proposals(
+                input_ids=input_ids,
+                previous_hidden_states=previous_hidden_states,
+                num_predict_tokens=num_predict_tokens,
+            )
 
     def load_model(
         self,

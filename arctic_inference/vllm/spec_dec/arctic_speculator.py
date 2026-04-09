@@ -34,10 +34,11 @@ from arctic_inference.vllm.spec_dec.vocab_parallel_embedding import (
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 
 from arctic_inference.py_custom_ops import (try_load_torch_library,
-                                            speculator_ln, sum_lstm)
+                                            speculator_ln, sum_lstm, sum_lstm_pypto)
 
 SQRT2 = 2**0.5
-USE_CUSTOM_OP = try_load_torch_library()
+# USE_CUSTOM_OP = try_load_torch_library()
+USE_CUSTOM_OP = False
 
 
 def padding_size(size: int) -> int:
@@ -52,12 +53,18 @@ from contextlib import contextmanager
 
 
 @contextmanager
-def graph_capture(device: torch.device):
-    from vllm.distributed.parallel_state import GraphCaptureContext
-    context = GraphCaptureContext(torch.cuda.Stream(device=device))
-    import vllm.distributed.parallel_state as parallel_state
-    with parallel_state._TP.graph_capture(context):
-        yield context
+def graph_capture(device):    
+    """NPU ACL Graph capture context manager."""    
+    stream = torch.npu.Stream(device=device)    
+    curr_stream = torch.npu.current_stream()    
+    if curr_stream != stream:        
+        stream.wait_stream(curr_stream)
+        class _GraphCaptureContext:        
+            pass
+        context = _GraphCaptureContext()    
+        context.stream = stream    
+        with torch.npu.stream(stream):        
+            yield context
 
 
 class MLPSpeculatorLayerNorm(nn.Module):
@@ -146,7 +153,7 @@ class ArcticMLPSpeculator(nn.Module, SpeculatorTPInit):
         self.tie_weights = config.tie_weights
         self.scale_input = config.scale_input
 
-        self.quantize_lm_head = True
+        self.quantize_lm_head = False
 
         quant_config = Fp8ConfigWithEmbedding(
         ) if self.quantize_lm_head else None
@@ -333,7 +340,7 @@ class ArcticMLPSpeculator(nn.Module, SpeculatorTPInit):
                 indices = indices + self.tp_rank * logits.shape[-1]
 
                 packed_data = torch.cat(
-                    [vals.to(torch.float64).view(torch.int64), indices], dim=0)
+                    [vals.to(torch.float64).view(torch.int32), indices], dim=0)
                 packed_data = self.TP_GROUP.all_gather(packed_data)
                 vals, indices = packed_data.split(batch_size, dim=0)
                 vals = vals.view(torch.float64)
@@ -380,10 +387,10 @@ class ArcticMLPSpeculator(nn.Module, SpeculatorTPInit):
                     "next_tokens"][i][:padded_size]
 
             if g is None:
-                device = torch.cuda.current_device()
+                device = torch.npu.current_device()
                 with graph_capture(device=device) as capture_context:
-                    g = torch.cuda.CUDAGraph()
-                    with torch.cuda.graph(g, stream=capture_context.stream):
+                    g = torch.npu.NPUGraph()
+                    with torch.npu.graph(g):
                         self.generate_token_ids(
                             padded_size,
                             num_predict_tokens,
@@ -473,7 +480,7 @@ class ArcticLSTMSpeculator(nn.Module, SpeculatorTPInit):
         self.tie_weights = config.tie_weights
         self.tie_lstm_embs = config.tie_lstm_embs
         self.scale_input = config.scale_input
-        self.quantize_lm_head = True
+        self.quantize_lm_head = False
 
         quant_config = Fp8ConfigWithEmbedding(
         ) if self.quantize_lm_head else None
@@ -713,7 +720,7 @@ class ArcticLSTMSpeculator(nn.Module, SpeculatorTPInit):
             z4 = self.forget_emb[actual_i](last_tokens).repeat(1, 1, 4)  # b n d
             states = self.projs[actual_proj_i](prev_state)
 
-            if USE_CUSTOM_OP:
+            if True:
                 # Shapes:
                 #   prev_state: [B, 1, D_eff] (e.g., 2880 in the first round and 4096 later)
                 #   states:     [B, 1, 4*D_gate] (e.g., 4*4096)
@@ -723,7 +730,9 @@ class ArcticLSTMSpeculator(nn.Module, SpeculatorTPInit):
 
                 orig_cell_shape = cell_states.shape           # [B, 1, D_gate]
                 pc_d  = cell_states.flatten(0, 1).contiguous()  # [B, D_gate]
- 
+
+                state_d = torch.empty_like(pc_d)
+                cell_d = torch.empty_like(pc_d)
                 # Optional precondition checks that mirror the kernel's TORCH_CHECKs:
                 assert states_4d.size(-1) % 4 == 0
                 assert z4_4d.size(-1) == states_4d.size(-1)
@@ -739,10 +748,16 @@ class ArcticLSTMSpeculator(nn.Module, SpeculatorTPInit):
                 eps_state  = float(self.state_ln[actual_i].eps)
                 use_fast_gelu = False
 
-                state_d, cell_d = sum_lstm(
+                # state_d, cell_d = sum_lstm(
+                #     states_4d, z4_4d, pc_d,
+                #     w_cell, b_cell, w_state, b_state,
+                #     alpha, eps_cell, eps_state, use_fast_gelu
+                # )
+                sum_lstm_pypto(
                     states_4d, z4_4d, pc_d,
                     w_cell, b_cell, w_state, b_state,
-                    alpha, eps_cell, eps_state, use_fast_gelu
+                    state_d, cell_d,
+                    alpha, eps_cell, eps_state
                 )
 
                 state       = state_d.reshape(orig_cell_shape)    # [B, 1, D_gate]
@@ -820,7 +835,7 @@ class ArcticLSTMSpeculator(nn.Module, SpeculatorTPInit):
                 indices = indices + self.tp_rank * logits.shape[-1]
 
                 packed_data = torch.cat(
-                    [vals.to(torch.float64).view(torch.int64), indices], dim=0)
+                    [vals.to(torch.float64).view(torch.int32), indices], dim=0)
                 packed_data = self.TP_GROUP.all_gather(packed_data)
                 vals, indices = packed_data.split(batch_size, dim=0)
                 vals = vals.view(torch.float64)
@@ -902,13 +917,13 @@ class ArcticLSTMSpeculator(nn.Module, SpeculatorTPInit):
                     "next_tokens"][i][:padded_size]
 
             if g is None:
-                device = torch.cuda.current_device()
+                device = torch.npu.current_device()
                 for i in range(num_predict_tokens):
                     self.static_cuda_buffers["next_tokens"][i][:padded_size] = torch.zeros(
                         (padded_size, 1), dtype=torch.long, device=device)
                 with graph_capture(device=device) as capture_context:
-                    g = torch.cuda.CUDAGraph()
-                    with torch.cuda.graph(g, stream=capture_context.stream):
+                    g = torch.npu.NPUGraph()
+                    with torch.npu.graph(g):
                         if self.method == "sum_lstm":
                             self.generate_token_ids(
                                 padded_size,
